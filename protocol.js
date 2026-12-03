@@ -1,0 +1,78 @@
+import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
+
+export const AUTHORIZATION = 'D1_BI15_ONE_CONTRACT';
+export const BUILD = 'DERIV_D1_RAILWAY_V13_2_DISABLED';
+export const BUY_ENABLED = false;
+export const DEMO_EXECUTION = false;
+export const OPERATIONAL_INFLUENCE = 'ZERO';
+export const NEW_RECURRING_COSTS = false;
+export const REAL_EXECUTION = false;
+export const LIMITS = Object.freeze({ stakeCents: 50, durationMinutes: 15, contracts: 1,
+  maxBodyBytes: 8192, clockSkewMs: 30000, intentAgeMs: 60000, connectMs: 5000,
+  rpcMs: 5000, brokerMs: 5000, bodyMs: 2000, totalMs: 20000, monitorMs: 1200000 });
+export const PAIRS = Object.freeze(['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD', 'USD/CAD', 'EUR/GBP']);
+export const sha = (s) => createHash('sha256').update(s).digest('hex');
+export const newId = () => randomUUID();
+export function fail(code) { throw new Error(code); }
+export function equal(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+export function signature(secret, method, path, ts, nonce, body) {
+  return createHmac('sha256', secret).update(['D1-HMAC-V1', method, path, ts, nonce, sha(body)].join('\n')).digest('hex');
+}
+export function signedHeaders(secret, method, path, body, now = Date.now(), nonce = newId()) {
+  const ts = String(now);
+  return { authorization: `Bearer ${secret}`, 'content-type': 'application/json',
+    'x-d1-timestamp': ts, 'x-d1-nonce': nonce,
+    'x-d1-signature': signature(secret, method, path, ts, nonce, body) };
+}
+export function authenticate(headers, method, path, body, secret, now = Date.now()) {
+  const ts = headers['x-d1-timestamp'], nonce = headers['x-d1-nonce'];
+  if (!secret || secret.length < 32 || !equal(headers.authorization, `Bearer ${secret}`) ||
+      typeof ts !== 'string' || !/^\d{13}$/.test(ts) || Math.abs(now - Number(ts)) > LIMITS.clockSkewMs ||
+      typeof nonce !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(nonce) ||
+      !equal(headers['x-d1-signature'], signature(secret, method, path, ts, nonce, body))) fail('AUTHENTICATION_FAILED');
+  return nonce;
+}
+export function demoUrl(raw) {
+  let u; try { u = new URL(raw); } catch { fail('INVALID_DEMO_SESSION'); }
+  const keys = [...u.searchParams.keys()];
+  if (u.protocol !== 'wss:' || u.hostname !== 'api.derivws.com' || u.port || u.username || u.password ||
+      u.hash || u.pathname !== '/trading/v1/options/ws/demo' || keys.length !== 1 || keys[0] !== 'otp' ||
+      !u.searchParams.get('otp') || u.searchParams.get('otp').length > 2048) fail('INVALID_DEMO_SESSION');
+  return u.href;
+}
+export function windowOpen(now) {
+  const t = new Date(now - 10800000);
+  return t.getUTCDay() >= 1 && t.getUTCDay() <= 5 && t.getUTCHours() >= 4 && t.getUTCHours() < 17;
+}
+export function validatePayload(p, accountId, now = Date.now(), recovery = false) {
+  const allowed = ['authorizationId','intentId','accountId','pair','direction','durationMinutes','stakeCents',
+    'decisionAt','validUntil','sessionUrl','sessionId'];
+  if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).some(k => !allowed.includes(k)) ||
+      Object.keys(p).length !== allowed.length || p.authorizationId !== AUTHORIZATION ||
+      !/^[a-f0-9-]{36}$/i.test(p.intentId) || !/^[a-f0-9-]{36}$/i.test(p.sessionId) || !/^DOT\d+$/.test(accountId || '') || p.accountId !== accountId ||
+      !PAIRS.includes(p.pair) || !['CALL','PUT'].includes(p.direction) || p.durationMinutes !== 15 ||
+      p.stakeCents !== 50 || !Number.isSafeInteger(p.stakeCents) ||
+      !Number.isSafeInteger(p.decisionAt) || !Number.isSafeInteger(p.validUntil) ||
+      p.validUntil <= p.decisionAt || p.validUntil - p.decisionAt > LIMITS.intentAgeMs ||
+      (!recovery && (!windowOpen(now) || p.decisionAt > now || now - p.decisionAt > LIMITS.intentAgeMs || p.validUntil <= now)))
+    fail('INVALID_D1_INTENT');
+  demoUrl(p.sessionUrl);
+  return p;
+}
+export function intentHash(p) {
+  // OTP is transient and never enters persistent identity or evidence.
+  return sha(JSON.stringify([p.authorizationId,p.intentId,p.accountId,p.pair,p.direction,
+    p.durationMinutes,p.stakeCents,p.decisionAt,p.validUntil]));
+}
+export function cents(n) {
+  const s = typeof n === 'number' && Number.isFinite(n) ? String(n) : n;
+  if (typeof s !== 'string' || !/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?$/.test(s)) fail('INVALID_MONEY');
+  const negative=s.startsWith('-'), [whole,fraction='']=s.replace(/^-/,'').split('.');
+  const amount=(BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0')))*(negative?-1n:1n);
+  if(amount>BigInt(Number.MAX_SAFE_INTEGER)||amount<BigInt(Number.MIN_SAFE_INTEGER))fail('INVALID_MONEY');
+  return Number(amount);
+}

@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import http from "http";
 import WebSocket from "ws";
+import { handleDemo } from "./entry.js";
 
 // deriv-probe-isolated V12 — surgical: paginated /stream/history (COMPLETE/PARTIAL/UNRECOVERABLE), proposal RateLimit stops full cycle, market timestamp immutable, pending proposal timeout.
 // deriv-probe-isolated V11 — DERIV_PERSISTENT_STREAMING_PHASE_B_V1: protected /stream/history (ticks_history style=ticks, gap recovery P1)
@@ -641,6 +642,7 @@ async function history(symbol, count) {
 }
 
 http.createServer(async (req, res) => {
+  if (await handleDemo(req, res)) return;
   const u = new URL(req.url, "http://x");
   res.setHeader("Content-Type", "application/json");
   // CORS only for public read endpoints; protected endpoints are server-to-server (no CORS header).
@@ -697,7 +699,9 @@ http.createServer(async (req, res) => {
   if (u.pathname === "/health" || u.pathname === "/") {
     return res.end(JSON.stringify({
       service: "deriv-probe-isolated",
-      version: 11,
+      version: 13.2,
+      collector_base_commit: "ffb32ccf7ddd225850327612e011fc5b1c5c6046",
+      demo_executor: { BUY_ENABLED: false, REAL_EXECUTION: false },
       deriv_15m_proposal_feed: feed15(),
       DERIV_3M_CAPABILITY: capability3m,
       DERIV_5M_CAPABILITY: capability5m,

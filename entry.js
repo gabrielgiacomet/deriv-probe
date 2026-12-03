@@ -1,0 +1,82 @@
+import { Worker } from 'node:worker_threads';
+import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD } from './protocol.js';
+
+let worker = null, pending = null, workerFailed = false, readers = 0;
+const controls = new Map();
+function stopWorker() {
+  workerFailed = true;
+  if (pending) { pending.resolve({ code: 409, status: 'EXECUTION_STATUS_UNKNOWN' }); pending = null; }
+  for (const p of controls.values()) p.resolve({code:409,status:'KILL_PERSISTENCE_UNKNOWN'});
+  controls.clear();
+  worker = null; // Never automatically restart/replay a potentially sent command.
+}
+function boot() {
+  if (worker || workerFailed) return worker;
+  worker = new Worker(new URL('./worker.js', import.meta.url), {
+    resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8, stackSizeMb: 2 },
+    env: { DERIV_EXECUTOR_SHARED_SECRET: process.env.DERIV_EXECUTOR_SHARED_SECRET || '',
+      DERIV_D1_DEMO_ACCOUNT_ID: process.env.DERIV_D1_DEMO_ACCOUNT_ID || '',
+      DERIV_D1_BROKER_URL: process.env.DERIV_D1_BROKER_URL || '' } });
+  worker.on('message', m => {
+    const control=controls.get(m.id);
+    if(control){controls.delete(m.id);control.resolve(m.result);return;}
+    if (!pending || m.id !== pending.id) return;
+    const p = pending; pending = null; p.resolve(m.result);
+  });
+  worker.on('error', stopWorker); worker.on('exit', stopWorker);
+  return worker;
+}
+async function readBody(req) {
+  if (Number(req.headers['content-length'] || 0) > LIMITS.maxBodyBytes) throw new Error('REQUEST_TOO_LARGE');
+  return new Promise((resolve, reject) => {
+    const chunks = []; let bytes = 0;
+    const timer = setTimeout(() => finish(new Error('BODY_TIMEOUT')), LIMITS.bodyMs);
+    const cleanup = () => { clearTimeout(timer); req.off('data', data); req.off('end', end); req.off('error', error); req.off('aborted', error); };
+    const finish = e => { cleanup(); if (e) { req.resume(); reject(e); } else resolve(Buffer.concat(chunks).toString('utf8')); };
+    const data = chunk => { bytes += chunk.length; if (bytes > LIMITS.maxBodyBytes) finish(new Error('REQUEST_TOO_LARGE')); else chunks.push(chunk); };
+    const end = () => finish(); const error = () => finish(new Error('INVALID_BODY'));
+    req.on('data', data); req.on('end', end); req.on('error', error); req.on('aborted', error);
+  });
+}
+function respond(res, code, status, signing) {
+  const body = JSON.stringify({ build: BUILD, status, BUY_ENABLED, REAL_EXECUTION: false });
+  res.statusCode = code; res.setHeader('content-type','application/json'); res.setHeader('cache-control','no-store');
+  if (signing) res.setHeader('x-d1-signature', signature(signing.secret, 'RESPONSE', signing.path, signing.ts, signing.nonce, body));
+  res.end(body);
+}
+export async function handleDemo(req, res) {
+  const path = String(req.url || '').split('?')[0];
+  if (!['/demo/execute','/demo/recover','/demo/kill'].includes(path)) return false;
+  // Every executor path is fully handled, never falls through to legacy CORS/collector.
+  if (req.method !== 'POST' || req.url !== path) { respond(res,405,'METHOD_NOT_ALLOWED'); return true; }
+  const secret = process.env.DERIV_EXECUTOR_SHARED_SECRET || '';
+  if (!secret || secret.length < 32 || req.headers.authorization !== `Bearer ${secret}`) {
+    req.resume(); respond(res,401,'AUTHENTICATION_FAILED'); return true;
+  }
+  if (readers >= 2 || (path === '/demo/kill' ? controls.size > 0 : pending)) { req.resume(); respond(res,429,'EXECUTOR_BUSY'); return true; }
+  readers++;
+  let signing;
+  try {
+    if (req.headers['content-type'] !== 'application/json') throw new Error('INVALID_BODY');
+    const raw = await readBody(req);
+    const nonce = authenticate(req.headers, 'POST', path, raw, secret);
+    signing = { secret, path, nonce, ts: req.headers['x-d1-timestamp'] };
+    if (path === '/demo/execute' && !BUY_ENABLED) { respond(res,423,'BUY_DISABLED',signing); return true; }
+    if (pending && path !== '/demo/kill') { respond(res,429,'EXECUTOR_BUSY',signing); return true; }
+    const w = boot(); if (!w) { respond(res,503,'EXECUTOR_CIRCUIT_OPEN',signing); return true; }
+    const id = newId();
+    const result = await new Promise(resolve => {
+      const timer = setTimeout(() => { if (pending?.id === id) { pending = null; resolve({ code:409,status:'EXECUTION_STATUS_UNKNOWN' }); } }, LIMITS.totalMs + 1000);
+      const item = { id, resolve: r => { clearTimeout(timer); resolve(r); } };
+      if(path==='/demo/kill') {
+        clearTimeout(timer);
+        const controlTimer=setTimeout(()=>{controls.delete(id);resolve({code:409,status:'KILL_PERSISTENCE_UNKNOWN'});},LIMITS.totalMs);
+        controls.set(id,{resolve:r=>{clearTimeout(controlTimer);resolve(r);}});
+      } else pending = item;
+      w.postMessage({ id, request: { method:'POST',path,headers: req.headers,raw } });
+    });
+    respond(res,result.code,result.status,signing);
+  } catch { respond(res,400,'INVALID_OR_UNAUTHENTICATED_REQUEST',signing); }
+  finally { readers--; }
+  return true;
+}

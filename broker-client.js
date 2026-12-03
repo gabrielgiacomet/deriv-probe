@@ -1,0 +1,47 @@
+import { signedHeaders, equal, signature, LIMITS, fail } from './protocol.js';
+import { safeEvidence } from './telemetry.js';
+
+export class BrokerClient {
+  constructor({ secret, url, fetcher = fetch }) {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' || u.hostname !== 'capitaltrading.lovable.app' ||
+        u.pathname !== '/api/public/deriv-d1/broker' || u.search || u.hash || u.username || u.password || u.port)
+      fail('INVALID_BROKER_URL');
+    this.url = u.href; this.path = u.pathname; this.secret = secret; this.fetcher = fetcher;
+  }
+  async call(action, data) {
+    const body = JSON.stringify({ action, ...data });
+    const headers = signedHeaders(this.secret, 'POST', this.path, body);
+    const r = await this.fetcher(this.url, { method: 'POST', headers, body, redirect: 'manual',
+      signal: AbortSignal.timeout(LIMITS.brokerMs) });
+    // Never return/log provider text, OTP, headers or credentials.
+    if (!r.ok) fail('BROKER_UNAVAILABLE');
+    const reader = r.body?.getReader(); if (!reader) fail('BROKER_INVALID_RESPONSE');
+    let text = '', bytes = 0;
+    let timer;
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('BROKER_BODY_TIMEOUT')), LIMITS.brokerMs); });
+    try {
+      const decoder = new TextDecoder();
+      while (true) { const chunk = await Promise.race([reader.read(),timeout]); if (chunk.done) break;
+        bytes += chunk.value.length; if (bytes > LIMITS.maxBodyBytes) fail('BROKER_INVALID_RESPONSE');
+        text += decoder.decode(chunk.value, { stream: true }); }
+      text += decoder.decode();
+    } finally { clearTimeout(timer); await reader.cancel().catch(() => {}); }
+    const expected = signature(this.secret, 'RESPONSE', this.path, headers['x-d1-timestamp'], headers['x-d1-nonce'], text);
+    if (!equal(r.headers.get('x-d1-signature'), expected)) fail('BROKER_INVALID_SIGNATURE');
+    let result; try { result = JSON.parse(text); } catch { fail('BROKER_INVALID_RESPONSE'); }
+    if (!result || typeof result !== 'object' || result.protocol !== 'D1-BROKER-V1') fail('BROKER_INVALID_RESPONSE');
+    return result;
+  }
+  status(p) { return this.call('status', { intentId: p.intentId }); }
+  replay(nonce, timestamp, path) { return this.call('replay',{nonce,timestamp,path}); }
+  kill() { return this.call('kill',{}); }
+  claim(p, hash, nonce, attemptId, preBuy) {
+    return this.call('claim', { intentId: p.intentId, requestHash: hash, nonce, attemptId,
+      accountId: p.accountId, pair: p.pair, direction: p.direction, stakeCents: p.stakeCents,
+      durationMinutes: p.durationMinutes, decisionAt: p.decisionAt, validUntil: p.validUntil,sessionId:p.sessionId,preBuy });
+  }
+  event(p, hash, attemptId, state, evidence = {}) {
+    return this.call('event', { intentId: p.intentId, requestHash: hash, attemptId, state, evidence:safeEvidence(evidence) });
+  }
+}

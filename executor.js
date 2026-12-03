@@ -1,0 +1,186 @@
+import { authenticate, validatePayload, intentHash, newId, LIMITS, cents, fail } from './protocol.js';
+import { ackEvidence, identityEvidence, contractEvidence, readStatement, recoverEvidence } from './evidence.js';
+import { latencyMetrics } from './telemetry.js';
+
+function snapshotMatches(s, p) {
+  return s.authorizationId === p.authorizationId && s.intentId === p.intentId && s.accountId === p.accountId &&
+    s.environment === 'DERIV_DEMO' && s.pair === p.pair && s.direction === p.direction &&
+    s.stakeCents === 50 && s.durationMinutes === 15 && s.decisionAt === p.decisionAt;
+}
+export function buyEvidence(m, p, proposalId) {
+  return ackEvidence(m, p, proposalId);
+}
+export function settlementEvidence(m, bought) {
+  const c = m.proposal_open_contract;
+  if (!c || String(c.contract_id) !== bought.contractId || cents(c.buy_price) !== 50 ||
+      String(c.transaction_ids?.buy) !== bought.buyTransactionId || c.date_expiry !== bought.expiration ||
+      !Number.isSafeInteger(bought.startTime) || bought.expiration-bought.startTime !== 900)
+    fail('INVALID_CONTRACT_EVIDENCE');
+  if (c.is_sold !== 1) return null;
+  if (!/^[0-9]+$/.test(String(c.transaction_ids?.sell)) || !['won','lost'].includes(c.status) ||
+      cents(c.sell_price) - 50 !== cents(c.profit)) fail('INVALID_SETTLEMENT_EVIDENCE');
+  return { ...bought, settlementTransactionId: String(c.transaction_ids.sell),
+    sellPriceCents: cents(c.sell_price), pnlCents: cents(c.profit), settledAt: c.sell_time,officialResult:c.status==='won'?'WIN':'LOSS' };
+}
+export function reconciliationEvidence(m, settled, accountId) {
+  const tx = m.statement?.transactions;
+  if (!Array.isArray(tx) || tx.length > 200) fail('STATEMENT_UNAVAILABLE');
+  const buys=tx.filter(t=>String(t.transaction_id)===settled.buyTransactionId);
+  const sells=tx.filter(t=>String(t.transaction_id)===settled.settlementTransactionId);
+  if (buys.length!==1 || sells.length!==1) fail('STATEMENT_INCOMPLETE');
+  const buy=buys[0],sell=sells[0];
+  if (String(buy.contract_id)!==settled.contractId || String(sell.contract_id)!==settled.contractId ||
+      buy.action_type!=='buy' || sell.action_type!=='sell' || cents(buy.amount)!==-50 ||
+      cents(sell.amount)!==settled.sellPriceCents || cents(buy.amount)+cents(sell.amount)!==settled.pnlCents)
+    fail('STATEMENT_PARITY_FAILURE');
+  return { ...settled, accountId, statementBuyCents:-50, statementSellCents:cents(sell.amount),
+    statementBuyId:String(buy.transaction_id),statementSellId:String(sell.transaction_id),
+    externalActivity:tx.filter(t=>String(t.transaction_id)!==settled.buyTransactionId && String(t.transaction_id)!==settled.settlementTransactionId)
+      .map(t=>({transactionId:String(t.transaction_id),actionType:t.action_type,amountCents:cents(t.amount)})) };
+}
+
+// enabled is injected ONLY by offline tests. The shipped worker always passes false.
+export class Executor {
+  constructor({ secret, accountId, broker, socketFactory, enabled = false, now = Date.now, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
+    this.secret = secret; this.accountId = accountId; this.broker = broker; this.socketFactory = socketFactory;
+    this.enabled = enabled; this.now = now; this.wait = wait; this.busy = false; this.killed = false; this.faults = 0;
+    this.monitor = null; this.activeSocket = null;
+  }
+  kill() { this.killed = true; } // Does not close an already-bought contract's read-only monitoring.
+  async handle({ method, path, headers, raw }) {
+    if (method !== 'POST' || !['/demo/execute','/demo/recover','/demo/kill'].includes(path)) return { code: 405, status: 'METHOD_NOT_ALLOWED' };
+    try {
+      const nonce = authenticate(headers, method, path, raw, this.secret, this.now());
+      if (path === '/demo/kill') {
+        if (raw !== '{}') fail('INVALID_D1_INTENT');
+        this.kill();
+        await this.broker.replay(nonce, Number(headers['x-d1-timestamp']), path);
+        await this.broker.kill();
+        return { code: 200, status: 'KILL_SWITCH_ACTIVE' };
+      }
+      let p; try { p = JSON.parse(raw); } catch { fail('INVALID_D1_INTENT'); }
+      validatePayload(p, this.accountId, this.now(), path === '/demo/recover');
+      if (path === '/demo/execute' && !this.enabled) return { code: 423, status: 'BUY_DISABLED' };
+      await this.broker.replay(nonce, Number(headers['x-d1-timestamp']), path);
+      if (this.busy) return { code: 429, status: 'EXECUTOR_BUSY' };
+      if (path === '/demo/execute' && (this.killed || this.faults >= 3)) return { code: 423, status: 'EXECUTOR_CIRCUIT_OPEN' };
+      this.busy = true;
+      try { return await this.run(p, nonce, path === '/demo/recover'); }
+      finally { if (!this.monitor) this.busy = false; }
+    } catch (e) {
+      this.faults++;
+      const safe = ['AUTHENTICATION_FAILED','INVALID_D1_INTENT','INVALID_DEMO_SESSION'];
+      return { code: e?.message === 'AUTHENTICATION_FAILED' ? 401 : 400,
+        status: safe.includes(e?.message) ? e.message : 'EXECUTOR_BLOCKED' };
+    }
+  }
+  async run(p, nonce, recovering) {
+    const hash = intentHash(p);
+    let attemptId = newId();
+    let consumed = false, bought = null;
+    const socket = this.socketFactory(); this.activeSocket = socket;
+    const deadline = setTimeout(() => socket.close(), LIMITS.totalMs);
+    try {
+      const s = await this.broker.status(p);
+      if (!snapshotMatches(s, p)) fail('BROKER_INTENT_MISMATCH');
+      if (!recovering && (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'CAPITAL_RESERVED' ||
+          s.otpAccountVerified !== true || s.requestHash)) return { code: 423, status: s.requestHash ? 'ALREADY_CONSUMED' : 'GOVERNANCE_BLOCKED' };
+      if (recovering && (!s.requestHash || s.requestHash !== hash || !s.attemptId)) fail('RECOVERY_NOT_BOUND');
+      if (recovering) attemptId = s.attemptId;
+      await socket.connect(p.sessionUrl);
+      const identity = await socket.rpc({ balance: 1 }, 'balance');
+      const identityAudit = identityEvidence(identity.balance, s.sessionBinding, p, this.now());
+      if (recovering) {
+        bought = s.evidence?.contractId ? s.evidence : await recoverEvidence(socket,s,p);
+        if (!/^[0-9]+$/.test(bought.contractId) || !Number.isSafeInteger(Number(bought.contractId)) ||
+            Number(bought.contractId) <= 0) fail('INVALID_CONTRACT_EVIDENCE');
+        clearTimeout(deadline);
+        this.startMonitor(p, hash, s.attemptId, socket, bought);
+        return { code: 202, status: 'READ_ONLY_RECOVERY_STARTED' };
+      }
+      const websocketConnectedAt = this.now(), proposalRequestedAt = this.now();
+      const quote = await socket.rpc({ proposal: 1, amount: 0.5, basis: 'stake', contract_type: p.direction,
+        currency: 'USD', duration: 15, duration_unit: 'm', underlying_symbol: 'frx' + p.pair.replace('/','') }, 'proposal');
+      const q = quote.proposal;
+      if (!q || typeof q.id !== 'string' || !q.id || q.id.startsWith('RWQ1:') || q.id.length > 128 ||
+          cents(q.ask_price) !== 50 || cents(q.payout) <= 50 || !Number.isFinite(q.spot_time) ||
+          q.spot_time * 1000 > this.now() || this.now() - q.spot_time * 1000 > 30000 ||
+          typeof s.decisionProbability !== 'number' || s.decisionProbability < 0 || s.decisionProbability > 1 ||
+          typeof s.requiredEdge !== 'number' || s.requiredEdge < 0 || s.requiredEdge > 1 ||
+          s.decisionProbability - q.ask_price / q.payout < s.requiredEdge) fail('INELIGIBLE_EXACT_PROPOSAL');
+      validatePayload(p, this.accountId, this.now());
+      if (this.killed) return { code: 423, status: 'KILL_SWITCH_ACTIVE' };
+      const preBuy = { ...identityAudit,proposalId:q.id,appId:s.appId,pair:p.pair,direction:p.direction,stakeCents:50,
+        shortcode:typeof q.shortcode==='string'?q.shortcode:null,quoteAskCents:cents(q.ask_price),quotePayoutCents:cents(q.payout),
+        signalTimestamp:p.decisionAt,websocketConnectedAt,proposalRequestedAt,proposalReceivedAt:this.now(),buyRequestedAt:this.now(),
+        decisionId:s.decisionId ?? null,paperTradeId:s.paperTradeId ?? null,
+        paperEntryPrice:s.paper?.entryPrice ?? null,paperBarrier:s.paper?.barrier ?? null,
+        paperExpiration:s.paper?.expiration ?? null,paperPayoutCents:s.paper?.payoutCents ?? null,
+        paperEntryPriceSource:s.paper?.entryPriceSource ?? null,paperQuotedAskCents:s.paper?.quotedAskCents ?? null,
+        paperStakeCents:s.paper?.stakeCents ?? null,paperReturnOnStake:s.paper?.returnOnStake ?? null,
+        paperProbability:s.paper?.probability ?? null,paperEconomicEdge:s.paper?.economicEdge ?? null };
+      // The durable broker atomically marks SUBMITTING and stores hash/nonce/attempt before any buy.
+      consumed = true; // Claim response loss may hide a committed permanent send marker.
+      const claim = await this.broker.claim(p, hash, nonce, attemptId, preBuy);
+      if (claim.granted !== true || claim.requestHash !== hash || claim.attemptId !== attemptId || claim.intentId !== p.intentId)
+        return { code: 409, status: 'ALREADY_CONSUMED' };
+      // Once claimed, any failure or late kill consumes the right permanently, including before send.
+      if (this.killed || p.validUntil <= this.now()) fail('SEND_ABORTED_AFTER_CLAIM');
+      const last = await this.broker.status(p);
+      if (last.killSwitch !== false || last.requestHash !== hash || last.attemptId !== attemptId || last.status !== 'SUBMITTING') fail('SEND_ABORTED_AFTER_CLAIM');
+      if(this.killed)fail('SEND_ABORTED_AFTER_CLAIM');
+      // The final status read can cross either deadline or the 17:00 BRT boundary.
+      validatePayload(p,this.accountId,this.now());
+      const buyRequestedAt=this.now();
+      const ack = await socket.rpc({ buy: q.id, price: 0.5 }, 'buy');
+      bought = { ...preBuy,...buyEvidence(ack, p, q.id),buyRequestedAt,buyAcknowledgedAt:this.now() };
+      bought.latencies=latencyMetrics(bought);
+      const identified = bought.buyTransactionId && bought.buyPriceCents===50 && !bought.evidenceErrors.length;
+      await this.broker.event(p, hash, attemptId, identified?'BUY_CONFIRMED':'EXECUTION_STATUS_UNKNOWN', bought);
+      clearTimeout(deadline);
+      this.startMonitor(p, hash, attemptId, socket, bought);
+      return { code: 202, status: identified ? 'BUY_CONFIRMED' : 'BUY_IDENTIFIED_DETAILS_PENDING' };
+    } catch {
+      this.faults++;
+      if (consumed || recovering) {
+        await this.broker.event(p, hash, attemptId, 'EXECUTION_STATUS_UNKNOWN', bought || {}).catch(() => {});
+        if (bought?.contractId) this.startMonitor(p,hash,attemptId,socket,bought);
+        return { code: 409, status: 'EXECUTION_STATUS_UNKNOWN' };
+      }
+      return { code: 423, status: 'EXECUTOR_BLOCKED' };
+    } finally {
+      clearTimeout(deadline);
+      if (!this.monitor) { socket.close(); this.activeSocket = null; }
+    }
+  }
+  startMonitor(p, hash, attemptId, socket, bought) {
+    this.monitor = this.follow(p, hash, attemptId, socket, bought).catch(async () => {
+      this.faults++;
+      await this.broker.event(p,hash,attemptId,'EXECUTION_STATUS_UNKNOWN',bought).catch(()=>{});
+    })
+      .finally(() => { socket.close(); this.monitor = null; this.busy = false; this.activeSocket = null; });
+  }
+  async follow(p, hash, attemptId, socket, bought) {
+    const start = this.now();
+    while (this.now() - start < LIMITS.monitorMs) {
+      const result = await socket.rpc({ proposal_open_contract: 1, contract_id: Number(bought.contractId) }, 'proposal_open_contract');
+      bought = contractEvidence(result.proposal_open_contract,bought,p);
+      if (bought.evidenceErrors?.length) fail('ACK_INTEGRITY_REQUIRES_HUMAN_REVIEW');
+      await this.broker.event(p, hash, attemptId, 'BUY_CONFIRMED', bought);
+      await this.broker.event(p, hash, attemptId, 'SETTLEMENT_PENDING', bought);
+      const settled = settlementEvidence(result, bought);
+      if (settled) {
+        await this.broker.event(p, hash, attemptId, 'SETTLED', settled);
+        const statement=await readStatement(socket,bought.startTime-60,bought.expiration+120);
+        const reconciliation=reconciliationEvidence(statement,settled,p.accountId);
+        const balance = await socket.rpc({balance:1},'balance');
+        if(balance.balance?.loginid!==p.accountId || balance.balance?.currency!=='USD')fail('DEMO_IDENTITY_NOT_PROVEN');
+        reconciliation.balanceAfterSettlementCents=cents(balance.balance.balance);
+        await this.broker.event(p,hash,attemptId,'RECONCILED',reconciliation);
+        return;
+      }
+      await this.wait(5000);
+    }
+    fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
+  }
+}
