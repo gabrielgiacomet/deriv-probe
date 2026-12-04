@@ -1,4 +1,4 @@
-import { authenticate, validatePayload, intentHash, newId, LIMITS, cents, fail } from './protocol.js';
+import { AUTHORIZATION, authenticate, validatePayload, intentHash, newId, LIMITS, cents, fail, validAppId } from './protocol.js';
 import { ackEvidence, identityEvidence, contractEvidence, readStatement, recoverEvidence } from './evidence.js';
 import { latencyMetrics } from './telemetry.js';
 
@@ -44,13 +44,25 @@ export class Executor {
   constructor({ secret, accountId, broker, socketFactory, enabled = false, now = Date.now, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
     this.secret = secret; this.accountId = accountId; this.broker = broker; this.socketFactory = socketFactory;
     this.enabled = enabled; this.now = now; this.wait = wait; this.busy = false; this.killed = false; this.faults = 0;
+    this.diagnosticFaults = 0;
     this.monitor = null; this.activeSocket = null;
   }
   kill() { this.killed = true; } // Does not close an already-bought contract's read-only monitoring.
   async handle({ method, path, headers, raw }) {
-    if (method !== 'POST' || !['/demo/execute','/demo/recover','/demo/kill'].includes(path)) return { code: 405, status: 'METHOD_NOT_ALLOWED' };
+    if (method !== 'POST' || !['/demo/execute','/demo/recover','/demo/kill','/demo/diagnostic'].includes(path)) return { code: 405, status: 'METHOD_NOT_ALLOWED' };
     try {
       const nonce = authenticate(headers, method, path, raw, this.secret, this.now());
+      if (path === '/demo/diagnostic') {
+        if (raw !== '{}') fail('INVALID_D1_INTENT');
+        const replayRes = await this.broker.replay(nonce, Number(headers['x-d1-timestamp']), path);
+        if (!replayRes || replayRes.authorizationId !== AUTHORIZATION || replayRes.accepted !== true) fail('BROKER_INVALID_RESPONSE');
+        const diag = await this.broker.diagnostic();
+        if (!diag || diag.authorizationId !== AUTHORIZATION || diag.status !== 'DIAGNOSTIC_OK' ||
+            diag.accountId !== this.accountId || diag.BUY_ENABLED !== false ||
+            diag.DEMO_EXECUTION !== false || diag.REAL_EXECUTION !== false ||
+            diag.operationalEffect !== 'ZERO') fail('BROKER_DIAGNOSTIC_MISMATCH');
+        return { code: 200, status: 'BIDIRECTIONAL_HMAC_VERIFIED' };
+      }
       if (path === '/demo/kill') {
         if (raw !== '{}') fail('INVALID_D1_INTENT');
         this.kill();
@@ -68,7 +80,17 @@ export class Executor {
       try { return await this.run(p, nonce, path === '/demo/recover'); }
       finally { if (!this.monitor) this.busy = false; }
     } catch (e) {
+      if (path === '/demo/diagnostic') {
+        this.diagnosticFaults++;
+        if (e?.message === 'REPLAY_OR_TIMESTAMP_REJECTED') return { code: 409, status: 'REPLAY_OR_TIMESTAMP_REJECTED' };
+        if (e?.message === 'AUTHENTICATION_FAILED') return { code: 401, status: 'AUTHENTICATION_FAILED' };
+        if (e?.message === 'INVALID_D1_INTENT') return { code: 400, status: 'INVALID_D1_INTENT' };
+        if (e?.message === 'BROKER_INVALID_SIGNATURE') return { code: 502, status: 'BROKER_INVALID_SIGNATURE' };
+        if (e?.message === 'BROKER_UNAVAILABLE') return { code: 503, status: 'BROKER_UNAVAILABLE' };
+        return { code: 502, status: 'DIAGNOSTIC_FAILED' };
+      }
       this.faults++;
+      if (e?.message === 'REPLAY_OR_TIMESTAMP_REJECTED') return { code: 409, status: 'REPLAY_OR_TIMESTAMP_REJECTED' };
       const safe = ['AUTHENTICATION_FAILED','INVALID_D1_INTENT','INVALID_DEMO_SESSION'];
       return { code: e?.message === 'AUTHENTICATION_FAILED' ? 401 : 400,
         status: safe.includes(e?.message) ? e.message : 'EXECUTOR_BLOCKED' };
@@ -109,6 +131,7 @@ export class Executor {
           typeof s.requiredEdge !== 'number' || s.requiredEdge < 0 || s.requiredEdge > 1 ||
           s.decisionProbability - q.ask_price / q.payout < s.requiredEdge) fail('INELIGIBLE_EXACT_PROPOSAL');
       validatePayload(p, this.accountId, this.now());
+      if (!validAppId(s.appId)) fail('INVALID_APP_ID');
       if (this.killed) return { code: 423, status: 'KILL_SWITCH_ACTIVE' };
       const preBuy = { ...identityAudit,proposalId:q.id,appId:s.appId,pair:p.pair,direction:p.direction,stakeCents:50,
         shortcode:typeof q.shortcode==='string'?q.shortcode:null,quoteAskCents:cents(q.ask_price),quotePayoutCents:cents(q.payout),

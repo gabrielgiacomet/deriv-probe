@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
 export const AUTHORIZATION = 'D1_BI15_ONE_CONTRACT';
-export const BUILD = 'DERIV_D1_RAILWAY_V13_2_DISABLED';
+export const BUILD = 'DERIV_D1_RAILWAY_V13_3_DISABLED';
 export const BUY_ENABLED = false;
 export const DEMO_EXECUTION = false;
 export const OPERATIONAL_INFLUENCE = 'ZERO';
@@ -14,6 +14,9 @@ export const PAIRS = Object.freeze(['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD', 
 export const sha = (s) => createHash('sha256').update(s).digest('hex');
 export const newId = () => randomUUID();
 export function fail(code) { throw new Error(code); }
+export function validAppId(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(value);
+}
 export function equal(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const x = Buffer.from(a), y = Buffer.from(b);

@@ -1,4 +1,4 @@
-import { signedHeaders, equal, signature, LIMITS, fail } from './protocol.js';
+import { AUTHORIZATION, signedHeaders, equal, signature, LIMITS, fail } from './protocol.js';
 import { safeEvidence } from './telemetry.js';
 
 export class BrokerClient {
@@ -15,7 +15,7 @@ export class BrokerClient {
     const r = await this.fetcher(this.url, { method: 'POST', headers, body, redirect: 'manual',
       signal: AbortSignal.timeout(LIMITS.brokerMs) });
     // Never return/log provider text, OTP, headers or credentials.
-    if (!r.ok) fail('BROKER_UNAVAILABLE');
+    if (!r.ok && r.status !== 409) fail('BROKER_UNAVAILABLE');
     const reader = r.body?.getReader(); if (!reader) fail('BROKER_INVALID_RESPONSE');
     let text = '', bytes = 0;
     let timer;
@@ -31,10 +31,19 @@ export class BrokerClient {
     if (!equal(r.headers.get('x-d1-signature'), expected)) fail('BROKER_INVALID_SIGNATURE');
     let result; try { result = JSON.parse(text); } catch { fail('BROKER_INVALID_RESPONSE'); }
     if (!result || typeof result !== 'object' || result.protocol !== 'D1-BROKER-V1') fail('BROKER_INVALID_RESPONSE');
+    if (r.status === 409) {
+      if (result.status !== 'REPLAY_OR_TIMESTAMP_REJECTED') fail('BROKER_INVALID_RESPONSE');
+      fail('REPLAY_OR_TIMESTAMP_REJECTED');
+    }
     return result;
   }
   status(p) { return this.call('status', { intentId: p.intentId }); }
-  replay(nonce, timestamp, path) { return this.call('replay',{nonce,timestamp,path}); }
+  diagnostic() { return this.call('diagnostic', {}); }
+  async replay(nonce, timestamp, path) {
+    const res = await this.call('replay', { nonce, timestamp, path });
+    if (res.authorizationId !== AUTHORIZATION || res.accepted !== true) fail('BROKER_INVALID_RESPONSE');
+    return res;
+  }
   kill() { return this.call('kill',{}); }
   claim(p, hash, nonce, attemptId, preBuy) {
     return this.call('claim', { intentId: p.intentId, requestHash: hash, nonce, attemptId,

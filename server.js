@@ -699,7 +699,7 @@ http.createServer(async (req, res) => {
   if (u.pathname === "/health" || u.pathname === "/") {
     return res.end(JSON.stringify({
       service: "deriv-probe-isolated",
-      version: 13.2,
+      version: 13.3,
       collector_base_commit: "ffb32ccf7ddd225850327612e011fc5b1c5c6046",
       demo_executor: { BUY_ENABLED: false, REAL_EXECUTION: false },
       deriv_15m_proposal_feed: feed15(),

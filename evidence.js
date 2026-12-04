@@ -1,4 +1,4 @@
-import { cents, fail } from './protocol.js';
+import { cents, fail, validAppId } from './protocol.js';
 
 export function officialId(value) {
   if (typeof value === 'number' && (!Number.isSafeInteger(value) || value <= 0)) fail('INVALID_OFFICIAL_ID');
@@ -73,7 +73,7 @@ export async function readStatement(socket, from, to) {
 }
 export async function recoverEvidence(socket, s, p) {
   const before=s.preBuy;
-  if(!before || !before.appId || !before.proposalId || !Number.isSafeInteger(before.buyRequestedAt) ||
+  if(!before || !validAppId(before.appId) || !before.proposalId || !Number.isSafeInteger(before.buyRequestedAt) ||
       before.pair!==p.pair || before.direction!==p.direction || before.stakeCents!==50)fail('RECOVERY_FINGERPRINT_MISSING');
   const at=Math.floor(before.buyRequestedAt/1000);
   const statement=await readStatement(socket,at-30,at+1800);

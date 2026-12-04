@@ -46,14 +46,15 @@ function respond(res, code, status, signing) {
 }
 export async function handleDemo(req, res) {
   const path = String(req.url || '').split('?')[0];
-  if (!['/demo/execute','/demo/recover','/demo/kill'].includes(path)) return false;
+  if (!['/demo/execute','/demo/recover','/demo/kill','/demo/diagnostic'].includes(path)) return false;
   // Every executor path is fully handled, never falls through to legacy CORS/collector.
   if (req.method !== 'POST' || req.url !== path) { respond(res,405,'METHOD_NOT_ALLOWED'); return true; }
   const secret = process.env.DERIV_EXECUTOR_SHARED_SECRET || '';
   if (!secret || secret.length < 32 || req.headers.authorization !== `Bearer ${secret}`) {
     req.resume(); respond(res,401,'AUTHENTICATION_FAILED'); return true;
   }
-  if (readers >= 2 || (path === '/demo/kill' ? controls.size > 0 : pending)) { req.resume(); respond(res,429,'EXECUTOR_BUSY'); return true; }
+  const isControl = path === '/demo/kill' || path === '/demo/diagnostic';
+  if (readers >= 2 || (isControl ? controls.size > 0 : pending)) { req.resume(); respond(res,429,'EXECUTOR_BUSY'); return true; }
   readers++;
   let signing;
   try {
@@ -62,15 +63,16 @@ export async function handleDemo(req, res) {
     const nonce = authenticate(req.headers, 'POST', path, raw, secret);
     signing = { secret, path, nonce, ts: req.headers['x-d1-timestamp'] };
     if (path === '/demo/execute' && !BUY_ENABLED) { respond(res,423,'BUY_DISABLED',signing); return true; }
-    if (pending && path !== '/demo/kill') { respond(res,429,'EXECUTOR_BUSY',signing); return true; }
+    if (pending && !isControl) { respond(res,429,'EXECUTOR_BUSY',signing); return true; }
     const w = boot(); if (!w) { respond(res,503,'EXECUTOR_CIRCUIT_OPEN',signing); return true; }
     const id = newId();
     const result = await new Promise(resolve => {
       const timer = setTimeout(() => { if (pending?.id === id) { pending = null; resolve({ code:409,status:'EXECUTION_STATUS_UNKNOWN' }); } }, LIMITS.totalMs + 1000);
       const item = { id, resolve: r => { clearTimeout(timer); resolve(r); } };
-      if(path==='/demo/kill') {
+      if(isControl) {
         clearTimeout(timer);
-        const controlTimer=setTimeout(()=>{controls.delete(id);resolve({code:409,status:'KILL_PERSISTENCE_UNKNOWN'});},LIMITS.totalMs);
+        const timeoutResult = path === '/demo/diagnostic' ? { code:503,status:'DIAGNOSTIC_TIMEOUT' } : { code:409,status:'KILL_PERSISTENCE_UNKNOWN' };
+        const controlTimer=setTimeout(()=>{controls.delete(id);resolve(timeoutResult);},LIMITS.totalMs);
         controls.set(id,{resolve:r=>{clearTimeout(controlTimer);resolve(r);}});
       } else pending = item;
       w.postMessage({ id, request: { method:'POST',path,headers: req.headers,raw } });
