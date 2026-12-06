@@ -1,3 +1,4 @@
+import { evaluateProposal } from './economics.js';
 import { AUTHORIZATION, authenticate, validatePayload, intentHash, newId, LIMITS, cents, fail, validAppId } from './protocol.js';
 import { ackEvidence, identityEvidence, contractEvidence, readStatement, recoverEvidence } from './evidence.js';
 import { latencyMetrics } from './telemetry.js';
@@ -103,10 +104,12 @@ export class Executor {
     const socket = this.socketFactory(); this.activeSocket = socket;
     const deadline = setTimeout(() => socket.close(), LIMITS.totalMs);
     try {
-      const s = await this.broker.status(p);
+      let s = await this.broker.status(p);
       if (!snapshotMatches(s, p)) fail('BROKER_INTENT_MISMATCH');
-      if (!recovering && (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'CAPITAL_RESERVED' ||
-          s.otpAccountVerified !== true || s.requestHash)) return { code: 423, status: s.requestHash ? 'ALREADY_CONSUMED' : 'GOVERNANCE_BLOCKED' };
+      if (!recovering && (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'VALIDATING' ||
+          s.otpAccountVerified !== true || s.requestHash ||
+          s.administrativeAuthorizationActive !== true || !Number.isSafeInteger(s.administrativeValidUntil) ||
+          s.administrativeValidUntil <= this.now() || p.validUntil > s.administrativeValidUntil)) fail('GOVERNANCE_BLOCKED');
       if (recovering && (!s.requestHash || s.requestHash !== hash || !s.attemptId)) fail('RECOVERY_NOT_BOUND');
       if (recovering) attemptId = s.attemptId;
       await socket.connect(p.sessionUrl);
@@ -124,6 +127,7 @@ export class Executor {
       const quote = await socket.rpc({ proposal: 1, amount: 0.5, basis: 'stake', contract_type: p.direction,
         currency: 'USD', duration: 15, duration_unit: 'm', underlying_symbol: 'frx' + p.pair.replace('/','') }, 'proposal');
       const q = quote.proposal;
+      const quoteMetrics = evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,probability:s.decisionProbability,requiredEdge:s.requiredEdge},this.now(),this.now());
       if (!q || typeof q.id !== 'string' || !q.id || q.id.startsWith('RWQ1:') || q.id.length > 128 ||
           cents(q.ask_price) !== 50 || cents(q.payout) <= 50 || !Number.isFinite(q.spot_time) ||
           q.spot_time * 1000 > this.now() || this.now() - q.spot_time * 1000 > 30000 ||
@@ -132,17 +136,25 @@ export class Executor {
           s.decisionProbability - q.ask_price / q.payout < s.requiredEdge) fail('INELIGIBLE_EXACT_PROPOSAL');
       validatePayload(p, this.accountId, this.now());
       if (!validAppId(s.appId)) fail('INVALID_APP_ID');
-      if (this.killed) return { code: 423, status: 'KILL_SWITCH_ACTIVE' };
+      if (this.killed) fail('KILL_SWITCH_ACTIVE');
       const preBuy = { ...identityAudit,proposalId:q.id,appId:s.appId,pair:p.pair,direction:p.direction,stakeCents:50,
         shortcode:typeof q.shortcode==='string'?q.shortcode:null,quoteAskCents:cents(q.ask_price),quotePayoutCents:cents(q.payout),
         signalTimestamp:p.decisionAt,websocketConnectedAt,proposalRequestedAt,proposalReceivedAt:this.now(),buyRequestedAt:this.now(),
+        quoteStartEpoch:quoteMetrics.officialStart,quoteExpirationEpoch:quoteMetrics.officialExpiration,
         decisionId:s.decisionId ?? null,paperTradeId:s.paperTradeId ?? null,
         paperEntryPrice:s.paper?.entryPrice ?? null,paperBarrier:s.paper?.barrier ?? null,
         paperExpiration:s.paper?.expiration ?? null,paperPayoutCents:s.paper?.payoutCents ?? null,
         paperEntryPriceSource:s.paper?.entryPriceSource ?? null,paperQuotedAskCents:s.paper?.quotedAskCents ?? null,
         paperStakeCents:s.paper?.stakeCents ?? null,paperReturnOnStake:s.paper?.returnOnStake ?? null,
         paperProbability:s.paper?.probability ?? null,paperEconomicEdge:s.paper?.economicEdge ?? null };
+      const reserved = await this.broker.reservePreflight(p,quoteMetrics);
+      if(reserved.reserved !== true || reserved.intentId !== p.intentId) fail('D1_RESERVATION_BLOCKED');
+      s = await this.broker.status(p);
+      if(s.status !== 'CAPITAL_RESERVED' || s.killSwitch !== false || s.safetyVerified !== true ||
+         s.administrativeAuthorizationActive !== true || !Number.isSafeInteger(s.administrativeValidUntil) ||
+         s.administrativeValidUntil <= this.now() || p.validUntil > s.administrativeValidUntil) fail('D1_RESERVATION_BLOCKED');
       // The durable broker atomically marks SUBMITTING and stores hash/nonce/attempt before any buy.
+      evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,probability:s.decisionProbability,requiredEdge:s.requiredEdge},quoteMetrics.receivedAt,this.now());
       consumed = true; // Claim response loss may hide a committed permanent send marker.
       const claim = await this.broker.claim(p, hash, nonce, attemptId, preBuy);
       if (claim.granted !== true || claim.requestHash !== hash || claim.attemptId !== attemptId || claim.intentId !== p.intentId)
@@ -150,13 +162,25 @@ export class Executor {
       // Once claimed, any failure or late kill consumes the right permanently, including before send.
       if (this.killed || p.validUntil <= this.now()) fail('SEND_ABORTED_AFTER_CLAIM');
       const last = await this.broker.status(p);
-      if (last.killSwitch !== false || last.requestHash !== hash || last.attemptId !== attemptId || last.status !== 'SUBMITTING') fail('SEND_ABORTED_AFTER_CLAIM');
+      if (last.killSwitch !== false || last.safetyVerified !== true || last.requestHash !== hash || last.attemptId !== attemptId ||
+          last.status !== 'SUBMITTING' || last.administrativeAuthorizationActive !== true ||
+          !Number.isSafeInteger(last.administrativeValidUntil) || last.administrativeValidUntil <= this.now() ||
+          p.validUntil > last.administrativeValidUntil) fail('SEND_ABORTED_AFTER_CLAIM');
       if(this.killed)fail('SEND_ABORTED_AFTER_CLAIM');
       // The final status read can cross either deadline or the 17:00 BRT boundary.
       validatePayload(p,this.accountId,this.now());
+      evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,probability:s.decisionProbability,requiredEdge:s.requiredEdge},quoteMetrics.receivedAt,this.now());
       const buyRequestedAt=this.now();
       const ack = await socket.rpc({ buy: q.id, price: 0.5 }, 'buy');
-      bought = { ...preBuy,...buyEvidence(ack, p, q.id),buyRequestedAt,buyAcknowledgedAt:this.now() };
+      const {quoteStartEpoch,quoteExpirationEpoch,...financialEvidence}=preBuy;
+      bought = { ...financialEvidence,...buyEvidence(ack, p, q.id),buyRequestedAt,buyAcknowledgedAt:this.now() };
+      // Official Deriv buy_response.schema.json omits expiry_time (confirmed in proposal_open_contract)
+      // and buy.start_time may legitimately advance within the 30s quote freshness window; duration (900s) and payout never relax.
+      const ackShift = bought.startTime !== undefined ? bought.startTime - quoteStartEpoch : null;
+      if (bought.demoPayoutCents !== quoteMetrics.payoutCents ||
+          (bought.startTime !== undefined && (ackShift < 0 || ackShift > 30)) ||
+          (bought.expiration !== undefined && (bought.startTime === undefined || bought.expiration - bought.startTime !== 900)))
+        fail('ACK_QUOTE_PARITY_FAILURE');
       bought.latencies=latencyMetrics(bought);
       const identified = bought.buyTransactionId && bought.buyPriceCents===50 && !bought.evidenceErrors.length;
       await this.broker.event(p, hash, attemptId, identified?'BUY_CONFIRMED':'EXECUTION_STATUS_UNKNOWN', bought);
@@ -170,6 +194,7 @@ export class Executor {
         if (bought?.contractId) this.startMonitor(p,hash,attemptId,socket,bought);
         return { code: 409, status: 'EXECUTION_STATUS_UNKNOWN' };
       }
+      await this.broker.abandonUnsent(p).catch(()=>{});
       return { code: 423, status: 'EXECUTOR_BLOCKED' };
     } finally {
       clearTimeout(deadline);

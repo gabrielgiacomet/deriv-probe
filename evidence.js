@@ -43,13 +43,25 @@ export function contractEvidence(c, bought, p) {
   if (c.transaction_ids?.buy !== undefined) e.buyTransactionId = officialId(c.transaction_ids.buy);
   if (bought.buyTransactionId && e.buyTransactionId !== bought.buyTransactionId) fail('INVALID_CONTRACT_EVIDENCE');
   e.buyPriceCents = cents(c.buy_price);
-  if (c.date_start !== undefined) e.startTime = epoch(c.date_start);
-  if (c.date_expiry !== undefined) e.expiration = epoch(c.date_expiry);
+  if (c.date_start !== undefined) {
+    const start = epoch(c.date_start);
+    if (bought.startTime !== undefined && start !== bought.startTime) fail('CONTRACT_TIME_PARITY_MISMATCH');
+    e.startTime = start;
+  }
+  if (c.date_expiry !== undefined) {
+    const exp = epoch(c.date_expiry);
+    if (bought.expiration !== undefined && exp !== bought.expiration) fail('CONTRACT_TIME_PARITY_MISMATCH');
+    e.expiration = exp;
+  }
   if (!e.startTime || !e.expiration || e.expiration - e.startTime !== 900) fail('CONTRACT_DURATION_NOT_VERIFIED');
   if (p && (c.currency !== 'USD' || c.underlying_symbol !== 'frx'+p.pair.replace('/','') || c.contract_type !== p.direction)) fail('CONTRACT_GEOMETRY_MISMATCH');
   if (c.entry_spot !== undefined && c.entry_spot !== null) e.demoEntryPrice = marketPrice(c.entry_spot);
   if (c.barrier !== undefined && c.barrier !== null) e.demoBarrier = marketPrice(c.barrier);
-  if (c.payout !== undefined && c.payout !== null) e.demoPayoutCents = cents(c.payout);
+  if (c.payout !== undefined && c.payout !== null) {
+    const payout = cents(c.payout);
+    if (bought.demoPayoutCents !== undefined && payout !== bought.demoPayoutCents) fail('CONTRACT_PAYOUT_PARITY_MISMATCH');
+    e.demoPayoutCents = payout;
+  }
   if (c.exit_spot !== undefined && c.exit_spot !== null) e.officialExitSpot = marketPrice(c.exit_spot);
   return e;
 }

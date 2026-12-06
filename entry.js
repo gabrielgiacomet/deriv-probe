@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD } from './protocol.js';
+import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD, validatePayload } from './protocol.js';
 
 let worker = null, pending = null, workerFailed = false, readers = 0;
 const controls = new Map();
@@ -39,21 +39,22 @@ async function readBody(req) {
   });
 }
 function respond(res, code, status, signing) {
-  const body = JSON.stringify({ build: BUILD, status, BUY_ENABLED, REAL_EXECUTION: false });
+  const data = typeof status === 'object' ? Object.fromEntries(Object.entries(status).filter(([key]) => ['status','contextId','accountId','currency','balanceCents','DEMO_EXECUTION','operationalEffect'].includes(key))) : {status};
+  const body = JSON.stringify({build:BUILD,...data,BUY_ENABLED,REAL_EXECUTION:false});
   res.statusCode = code; res.setHeader('content-type','application/json'); res.setHeader('cache-control','no-store');
   if (signing) res.setHeader('x-d1-signature', signature(signing.secret, 'RESPONSE', signing.path, signing.ts, signing.nonce, body));
   res.end(body);
 }
 export async function handleDemo(req, res) {
   const path = String(req.url || '').split('?')[0];
-  if (!['/demo/execute','/demo/recover','/demo/kill','/demo/diagnostic'].includes(path)) return false;
+  if (!['/demo/execute','/demo/recover','/demo/kill','/demo/diagnostic','/demo/session-diagnostic'].includes(path)) return false;
   // Every executor path is fully handled, never falls through to legacy CORS/collector.
   if (req.method !== 'POST' || req.url !== path) { respond(res,405,'METHOD_NOT_ALLOWED'); return true; }
   const secret = process.env.DERIV_EXECUTOR_SHARED_SECRET || '';
   if (!secret || secret.length < 32 || req.headers.authorization !== `Bearer ${secret}`) {
     req.resume(); respond(res,401,'AUTHENTICATION_FAILED'); return true;
   }
-  const isControl = path === '/demo/kill' || path === '/demo/diagnostic';
+  const isControl = path === '/demo/kill' || path === '/demo/diagnostic' || path === '/demo/session-diagnostic';
   if (readers >= 2 || (isControl ? controls.size > 0 : pending)) { req.resume(); respond(res,429,'EXECUTOR_BUSY'); return true; }
   readers++;
   let signing;
@@ -62,7 +63,12 @@ export async function handleDemo(req, res) {
     const raw = await readBody(req);
     const nonce = authenticate(req.headers, 'POST', path, raw, secret);
     signing = { secret, path, nonce, ts: req.headers['x-d1-timestamp'] };
-    if (path === '/demo/execute' && !BUY_ENABLED) { respond(res,423,'BUY_DISABLED',signing); return true; }
+    if (['/demo/execute','/demo/kill'].includes(path) && !BUY_ENABLED) { respond(res,423,'BUY_DISABLED',signing); return true; }
+    if(path==='/demo/recover'){
+      try{validatePayload(JSON.parse(raw),process.env.DERIV_D1_DEMO_ACCOUNT_ID||'',Date.now(),true);}
+      catch{respond(res,423,'BUY_DISABLED',signing);return true;}
+      // Executor verifies the durable consumed hash before opening a read-only recovery socket.
+    }
     if (pending && !isControl) { respond(res,429,'EXECUTOR_BUSY',signing); return true; }
     const w = boot(); if (!w) { respond(res,503,'EXECUTOR_CIRCUIT_OPEN',signing); return true; }
     const id = newId();
@@ -77,7 +83,7 @@ export async function handleDemo(req, res) {
       } else pending = item;
       w.postMessage({ id, request: { method:'POST',path,headers: req.headers,raw } });
     });
-    respond(res,result.code,result.status,signing);
+    respond(res,result.code,path === '/demo/session-diagnostic' ? result : result.status,signing);
   } catch { respond(res,400,'INVALID_OR_UNAUTHENTICATED_REQUEST',signing); }
   finally { readers--; }
   return true;

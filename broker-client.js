@@ -2,20 +2,20 @@ import { AUTHORIZATION, signedHeaders, equal, signature, LIMITS, fail } from './
 import { safeEvidence } from './telemetry.js';
 
 export class BrokerClient {
-  constructor({ secret, url, fetcher = fetch }) {
+  constructor({ secret, url, fetcher = fetch, now = Date.now }) {
     const u = new URL(url);
     if (u.protocol !== 'https:' || u.hostname !== 'capitaltrading.lovable.app' ||
         u.pathname !== '/api/public/deriv-d1/broker' || u.search || u.hash || u.username || u.password || u.port)
       fail('INVALID_BROKER_URL');
-    this.url = u.href; this.path = u.pathname; this.secret = secret; this.fetcher = fetcher;
+    this.url = u.href; this.path = u.pathname; this.secret = secret; this.fetcher = fetcher; this.now = now;
   }
   async call(action, data) {
     const body = JSON.stringify({ action, ...data });
-    const headers = signedHeaders(this.secret, 'POST', this.path, body);
+    const headers = signedHeaders(this.secret, 'POST', this.path, body, this.now());
     const r = await this.fetcher(this.url, { method: 'POST', headers, body, redirect: 'manual',
       signal: AbortSignal.timeout(LIMITS.brokerMs) });
     // Never return/log provider text, OTP, headers or credentials.
-    if (!r.ok && r.status !== 409) fail('BROKER_UNAVAILABLE');
+    if (!r.ok && r.status !== 409 && r.status !== 429) fail('BROKER_UNAVAILABLE');
     const reader = r.body?.getReader(); if (!reader) fail('BROKER_INVALID_RESPONSE');
     let text = '', bytes = 0;
     let timer;
@@ -31,6 +31,10 @@ export class BrokerClient {
     if (!equal(r.headers.get('x-d1-signature'), expected)) fail('BROKER_INVALID_SIGNATURE');
     let result; try { result = JSON.parse(text); } catch { fail('BROKER_INVALID_RESPONSE'); }
     if (!result || typeof result !== 'object' || result.protocol !== 'D1-BROKER-V1') fail('BROKER_INVALID_RESPONSE');
+    if (r.status === 429) {
+      if (!['DIAGNOSTIC_RATE_LIMIT','DIAGNOSTIC_BUSY'].includes(result.status)) fail('BROKER_INVALID_RESPONSE');
+      fail(result.status);
+    }
     if (r.status === 409) {
       if (result.status !== 'REPLAY_OR_TIMESTAMP_REJECTED') fail('BROKER_INVALID_RESPONSE');
       fail('REPLAY_OR_TIMESTAMP_REJECTED');
@@ -44,6 +48,8 @@ export class BrokerClient {
     if (res.authorizationId !== AUTHORIZATION || res.accepted !== true) fail('BROKER_INVALID_RESPONSE');
     return res;
   }
+  reservePreflight(p, q) { return this.call('reserve_preflight', {intentId:p.intentId,sessionId:p.sessionId,quote:Object.fromEntries(['proposalId','askCents','payoutCents','receivedAt','proposalSpotTime','officialStart','officialExpiration'].map(k=>[k,q[k]]))}); }
+  abandonUnsent(p) { return this.call('abandon_unsent',{intentId:p.intentId}); }
   kill() { return this.call('kill',{}); }
   claim(p, hash, nonce, attemptId, preBuy) {
     return this.call('claim', { intentId: p.intentId, requestHash: hash, nonce, attemptId,
