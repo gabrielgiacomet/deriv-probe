@@ -4,7 +4,7 @@ import { createWorkerRuntime } from './worker-runtime.js';
 let dispatch;
 try {
   const secret = process.env.DERIV_EXECUTOR_SHARED_SECRET || '';
-  dispatch = createWorkerRuntime({ secret, accountId: process.env.DERIV_D1_DEMO_ACCOUNT_ID || '', brokerUrl: process.env.DERIV_D1_BROKER_URL || '', enabled:false });
+  dispatch = createWorkerRuntime({ secret, accountId: process.env.DERIV_D1_DEMO_ACCOUNT_ID || '', brokerUrl: process.env.DERIV_D1_BROKER_URL || '' });
 } catch { /* Missing configuration is a blocked executor, never a collector failure. */ }
 
 parentPort?.on('message', async msg => {

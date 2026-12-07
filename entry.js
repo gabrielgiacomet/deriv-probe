@@ -64,6 +64,8 @@ export async function handleDemo(req, res) {
     const nonce = authenticate(req.headers, 'POST', path, raw, secret);
     signing = { secret, path, nonce, ts: req.headers['x-d1-timestamp'] };
     if (['/demo/execute','/demo/kill'].includes(path) && !BUY_ENABLED) { respond(res,423,'BUY_DISABLED',signing); return true; }
+    // Remote liveness probe ('{}' carries no intent): answered signed before the worker, never counted as an executor fault.
+    if (path === '/demo/execute' && raw === '{}') { respond(res,423,BUY_ENABLED?'EXECUTE_PROBE_NO_INTENT':'BUY_DISABLED',signing); return true; }
     if(path==='/demo/recover'){
       try{validatePayload(JSON.parse(raw),process.env.DERIV_D1_DEMO_ACCOUNT_ID||'',Date.now(),true);}
       catch{respond(res,423,'BUY_DISABLED',signing);return true;}

@@ -1,8 +1,8 @@
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
 export const AUTHORIZATION = 'D1_BI15_ONE_CONTRACT';
-export const BUILD = 'DERIV_D1_RAILWAY_V14_DISABLED';
-export const BUY_ENABLED = false;
+export const BUILD = 'DERIV_D1_RAILWAY_V15_SINGLE_DEMO';
+export const BUY_ENABLED = true;
 export const DEMO_EXECUTION = false;
 export const OPERATIONAL_INFLUENCE = 'ZERO';
 export const NEW_RECURRING_COSTS = false;
