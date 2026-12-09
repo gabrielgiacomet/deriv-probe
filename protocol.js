@@ -1,13 +1,15 @@
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 
-export const AUTHORIZATION = 'D1_BI15_ONE_CONTRACT';
-export const BUILD = 'DERIV_D1_RAILWAY_V15_SINGLE_DEMO';
+export const AUTHORIZATION = 'D1_BI15_CONTINUOUS_DEMO';
+export const ROLLBACK_AUTHORIZATION_V15 = 'D1_BI15_ONE_CONTRACT'; // never accepted by V16
+export const BUILD = 'DERIV_D1_RAILWAY_V16_CONTINUOUS_DEMO';
 export const BUY_ENABLED = true;
 export const DEMO_EXECUTION = false;
 export const OPERATIONAL_INFLUENCE = 'ZERO';
 export const NEW_RECURRING_COSTS = false;
 export const REAL_EXECUTION = false;
-export const LIMITS = Object.freeze({ stakeCents: 50, durationMinutes: 15, contracts: 1,
+export const LIMITS = Object.freeze({ // stake/duration/contracts come only from the signed canonical config
+ 
   maxBodyBytes: 8192, clockSkewMs: 30000, intentAgeMs: 60000, connectMs: 5000,
   rpcMs: 5000, brokerMs: 5000, bodyMs: 2000, totalMs: 20000, monitorMs: 1200000 });
 export const PAIRS = Object.freeze(['EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD', 'USD/CAD', 'EUR/GBP']);
@@ -47,21 +49,19 @@ export function demoUrl(raw) {
       !u.searchParams.get('otp') || u.searchParams.get('otp').length > 2048) fail('INVALID_DEMO_SESSION');
   return u.href;
 }
-export function windowOpen(now) {
-  const t = new Date(now - 10800000);
-  return t.getUTCDay() >= 1 && t.getUTCDay() <= 5 && t.getUTCHours() >= 4 && t.getUTCHours() < 17;
-}
+// V16: no fixed trading window here; the executor checks the signed canonical config window (configWindowOpen).
 export function validatePayload(p, accountId, now = Date.now(), recovery = false) {
   const allowed = ['authorizationId','intentId','accountId','pair','direction','durationMinutes','stakeCents',
-    'decisionAt','validUntil','sessionUrl','sessionId'];
+    'decisionAt','validUntil','sessionUrl','sessionId','configHash'];
   if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).some(k => !allowed.includes(k)) ||
       Object.keys(p).length !== allowed.length || p.authorizationId !== AUTHORIZATION ||
       !/^[a-f0-9-]{36}$/i.test(p.intentId) || !/^[a-f0-9-]{36}$/i.test(p.sessionId) || !/^DOT\d+$/.test(accountId || '') || p.accountId !== accountId ||
-      !PAIRS.includes(p.pair) || !['CALL','PUT'].includes(p.direction) || p.durationMinutes !== 15 ||
-      p.stakeCents !== 50 || !Number.isSafeInteger(p.stakeCents) ||
+      !PAIRS.includes(p.pair) || !['CALL','PUT'].includes(p.direction) || !Number.isSafeInteger(p.durationMinutes) || p.durationMinutes < 1 || p.durationMinutes > 1440 ||
+      !Number.isSafeInteger(p.stakeCents) || p.stakeCents < 35 || p.stakeCents > 100000 ||
+      typeof p.configHash !== 'string' || !/^[a-f0-9]{64}$/.test(p.configHash) ||
       !Number.isSafeInteger(p.decisionAt) || !Number.isSafeInteger(p.validUntil) ||
       p.validUntil <= p.decisionAt || p.validUntil - p.decisionAt > LIMITS.intentAgeMs ||
-      (!recovery && (!windowOpen(now) || p.decisionAt > now || now - p.decisionAt > LIMITS.intentAgeMs || p.validUntil <= now)))
+      (!recovery && (p.decisionAt > now || now - p.decisionAt > LIMITS.intentAgeMs || p.validUntil <= now)))
     fail('INVALID_D1_INTENT');
   demoUrl(p.sessionUrl);
   return p;
@@ -69,7 +69,7 @@ export function validatePayload(p, accountId, now = Date.now(), recovery = false
 export function intentHash(p) {
   // OTP is transient and never enters persistent identity or evidence.
   return sha(JSON.stringify([p.authorizationId,p.intentId,p.accountId,p.pair,p.direction,
-    p.durationMinutes,p.stakeCents,p.decisionAt,p.validUntil]));
+    p.durationMinutes,p.stakeCents,p.decisionAt,p.validUntil,p.configHash]));
 }
 export function cents(n) {
   const s = typeof n === 'number' && Number.isFinite(n) ? String(n) : n;

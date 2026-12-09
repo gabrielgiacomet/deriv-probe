@@ -38,7 +38,7 @@ export function ackEvidence(message, p, proposalId) {
 }
 export function epoch(v) { if(!Number.isSafeInteger(v)||v<=0)fail('INVALID_EPOCH');return v; }
 export function contractEvidence(c, bought, p) {
-  if (!c || officialId(c.contract_id) !== bought.contractId || cents(c.buy_price) !== 50) fail('INVALID_CONTRACT_EVIDENCE');
+  if (!c || officialId(c.contract_id) !== bought.contractId || !p || cents(c.buy_price) !== p.stakeCents) fail('INVALID_CONTRACT_EVIDENCE');
   const e = { ...bought };
   if (c.transaction_ids?.buy !== undefined) e.buyTransactionId = officialId(c.transaction_ids.buy);
   if (bought.buyTransactionId && e.buyTransactionId !== bought.buyTransactionId) fail('INVALID_CONTRACT_EVIDENCE');
@@ -53,7 +53,7 @@ export function contractEvidence(c, bought, p) {
     if (bought.expiration !== undefined && exp !== bought.expiration) fail('CONTRACT_TIME_PARITY_MISMATCH');
     e.expiration = exp;
   }
-  if (!e.startTime || !e.expiration || e.expiration - e.startTime !== 900) fail('CONTRACT_DURATION_NOT_VERIFIED');
+  if (!e.startTime || !e.expiration || e.expiration - e.startTime !== p.durationMinutes * 60) fail('CONTRACT_DURATION_NOT_VERIFIED');
   if (p && (c.currency !== 'USD' || c.underlying_symbol !== 'frx'+p.pair.replace('/','') || c.contract_type !== p.direction)) fail('CONTRACT_GEOMETRY_MISMATCH');
   if (c.entry_spot !== undefined && c.entry_spot !== null) e.demoEntryPrice = marketPrice(c.entry_spot);
   if (c.barrier !== undefined && c.barrier !== null) e.demoBarrier = marketPrice(c.barrier);
@@ -86,12 +86,12 @@ export async function readStatement(socket, from, to) {
 export async function recoverEvidence(socket, s, p) {
   const before=s.preBuy;
   if(!before || !validAppId(before.appId) || !before.proposalId || !Number.isSafeInteger(before.buyRequestedAt) ||
-      before.pair!==p.pair || before.direction!==p.direction || before.stakeCents!==50)fail('RECOVERY_FINGERPRINT_MISSING');
+      before.pair!==p.pair || before.direction!==p.direction || before.stakeCents!==p.stakeCents || before.configHash!==p.configHash)fail('RECOVERY_FINGERPRINT_MISSING');
   const at=Math.floor(before.buyRequestedAt/1000);
   const statement=await readStatement(socket,at-30,at+1800);
   const matches=statement.statement.transactions.filter(t=>{
     try { return t.action_type==='buy' && String(t.app_id)===String(before.appId) && (!before.shortcode || t.shortcode===before.shortcode) &&
-      cents(t.amount)===-50 && Number.isSafeInteger(t.transaction_time) && t.transaction_time>=at-2 && t.transaction_time<=at+30 &&
+      cents(t.amount)===-p.stakeCents && Number.isSafeInteger(t.transaction_time) && t.transaction_time>=at-2 && t.transaction_time<=at+30 &&
       (!s.evidence?.contractId || String(t.contract_id)===s.evidence.contractId) &&
       (!s.evidence?.buyTransactionId || String(t.transaction_id)===s.evidence.buyTransactionId); } catch { return false; }
   });
@@ -99,7 +99,7 @@ export async function recoverEvidence(socket, s, p) {
   const verified=[];
   for(const t of matches) {
     const e={proposalId:before.proposalId,contractId:officialId(t.contract_id),buyTransactionId:officialId(t.transaction_id),
-      buyPriceCents:50,purchaseTime:t.transaction_time};
+      buyPriceCents:p.stakeCents,purchaseTime:t.transaction_time};
     if(typeof t.shortcode==='string')e.shortcode=t.shortcode;
     const m=await socket.rpc({proposal_open_contract:1,contract_id:Number(e.contractId)},'proposal_open_contract');
     try {

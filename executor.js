@@ -2,24 +2,31 @@ import { evaluateProposal } from './economics.js';
 import { AUTHORIZATION, authenticate, validatePayload, intentHash, newId, LIMITS, cents, fail, validAppId } from './protocol.js';
 import { ackEvidence, identityEvidence, contractEvidence, readStatement, recoverEvidence } from './evidence.js';
 import { latencyMetrics } from './telemetry.js';
+import { validateConfig, configWindowOpen, admit, INFRASTRUCTURE_SLOT_LIMIT } from './operational-config.js';
 
 function snapshotMatches(s, p) {
   return s.authorizationId === p.authorizationId && s.intentId === p.intentId && s.accountId === p.accountId &&
     s.environment === 'DERIV_DEMO' && s.pair === p.pair && s.direction === p.direction &&
-    s.stakeCents === 50 && s.durationMinutes === 15 && s.decisionAt === p.decisionAt;
+    s.stakeCents === p.stakeCents && s.durationMinutes === p.durationMinutes && s.decisionAt === p.decisionAt;
+}
+// V16: the database-signed canonical config must match the intent exactly; client values are never trusted.
+export function configFor(s, p) {
+  const c = validateConfig(s?.operationalConfig);
+  if (c.configHash !== p.configHash || c.stakeCents !== p.stakeCents || c.durationMinutes !== p.durationMinutes) throw new Error('CONFIG_INTENT_MISMATCH');
+  return c;
 }
 export function buyEvidence(m, p, proposalId) {
   return ackEvidence(m, p, proposalId);
 }
 export function settlementEvidence(m, bought) {
   const c = m.proposal_open_contract;
-  if (!c || String(c.contract_id) !== bought.contractId || cents(c.buy_price) !== 50 ||
+  if (!c || String(c.contract_id) !== bought.contractId || cents(c.buy_price) !== bought.buyPriceCents ||
       String(c.transaction_ids?.buy) !== bought.buyTransactionId || c.date_expiry !== bought.expiration ||
-      !Number.isSafeInteger(bought.startTime) || bought.expiration-bought.startTime !== 900)
+      !Number.isSafeInteger(bought.startTime) || bought.expiration-bought.startTime !== bought.durationSeconds)
     fail('INVALID_CONTRACT_EVIDENCE');
   if (c.is_sold !== 1) return null;
   if (!/^[0-9]+$/.test(String(c.transaction_ids?.sell)) || !['won','lost'].includes(c.status) ||
-      cents(c.sell_price) - 50 !== cents(c.profit)) fail('INVALID_SETTLEMENT_EVIDENCE');
+      cents(c.sell_price) - bought.buyPriceCents !== cents(c.profit)) fail('INVALID_SETTLEMENT_EVIDENCE');
   return { ...bought, settlementTransactionId: String(c.transaction_ids.sell),
     sellPriceCents: cents(c.sell_price), pnlCents: cents(c.profit), settledAt: c.sell_time,officialResult:c.status==='won'?'WIN':'LOSS' };
 }
@@ -31,10 +38,10 @@ export function reconciliationEvidence(m, settled, accountId) {
   if (buys.length!==1 || sells.length!==1) fail('STATEMENT_INCOMPLETE');
   const buy=buys[0],sell=sells[0];
   if (String(buy.contract_id)!==settled.contractId || String(sell.contract_id)!==settled.contractId ||
-      buy.action_type!=='buy' || sell.action_type!=='sell' || cents(buy.amount)!==-50 ||
+      buy.action_type!=='buy' || sell.action_type!=='sell' || cents(buy.amount)!==-settled.buyPriceCents ||
       cents(sell.amount)!==settled.sellPriceCents || cents(buy.amount)+cents(sell.amount)!==settled.pnlCents)
     fail('STATEMENT_PARITY_FAILURE');
-  return { ...settled, accountId, statementBuyCents:-50, statementSellCents:cents(sell.amount),
+  return { ...settled, accountId, statementBuyCents:-settled.buyPriceCents, statementSellCents:cents(sell.amount),
     statementBuyId:String(buy.transaction_id),statementSellId:String(sell.transaction_id),
     externalActivity:tx.filter(t=>String(t.transaction_id)!==settled.buyTransactionId && String(t.transaction_id)!==settled.settlementTransactionId)
       .map(t=>({transactionId:String(t.transaction_id),actionType:t.action_type,amountCents:cents(t.amount)})) };
@@ -44,9 +51,9 @@ export function reconciliationEvidence(m, settled, accountId) {
 export class Executor {
   constructor({ secret, accountId, broker, socketFactory, enabled = false, now = Date.now, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
     this.secret = secret; this.accountId = accountId; this.broker = broker; this.socketFactory = socketFactory;
-    this.enabled = enabled; this.now = now; this.wait = wait; this.busy = false; this.killed = false; this.faults = 0;
+    this.enabled = enabled; this.now = now; this.wait = wait; this.slots = new Map(); this.killed = false; this.faults = 0;
     this.diagnosticFaults = 0;
-    this.monitor = null; this.activeSocket = null;
+    this.reconcileRequired = false;
   }
   kill() { this.killed = true; } // Does not close an already-bought contract's read-only monitoring.
   async handle({ method, path, headers, raw }) {
@@ -75,11 +82,13 @@ export class Executor {
       validatePayload(p, this.accountId, this.now(), path === '/demo/recover');
       if (path === '/demo/execute' && !this.enabled) return { code: 423, status: 'BUY_DISABLED' };
       await this.broker.replay(nonce, Number(headers['x-d1-timestamp']), path);
-      if (this.busy) return { code: 429, status: 'EXECUTOR_BUSY' };
-      if (path === '/demo/execute' && (this.killed || this.faults >= 3)) return { code: 423, status: 'EXECUTOR_CIRCUIT_OPEN' };
-      this.busy = true;
-      try { return await this.run(p, nonce, path === '/demo/recover'); }
-      finally { if (!this.monitor) this.busy = false; }
+      if (this.slots.has(p.intentId)) return { code: 409, status: 'DUPLICATE_INTENT' };
+      if (this.slots.size >= INFRASTRUCTURE_SLOT_LIMIT) return { code: 429, status: 'EXECUTOR_BUSY' };
+      if (path === '/demo/execute' && (this.killed || this.faults >= 3 || this.reconcileRequired)) return { code: 423, status: 'EXECUTOR_CIRCUIT_OPEN' };
+      const slot = { intentId: p.intentId, monitor: null, socket: null };
+      this.slots.set(p.intentId, slot);
+      try { return await this.run(p, nonce, path === '/demo/recover', slot); }
+      finally { if (!slot.monitor) this.slots.delete(p.intentId); }
     } catch (e) {
       if (path === '/demo/diagnostic') {
         this.diagnosticFaults++;
@@ -97,15 +106,21 @@ export class Executor {
         status: safe.includes(e?.message) ? e.message : 'EXECUTOR_BLOCKED' };
     }
   }
-  async run(p, nonce, recovering) {
+  async run(p, nonce, recovering, slot = { monitor: null, socket: null }) {
     const hash = intentHash(p);
     let attemptId = newId();
     let consumed = false, bought = null;
-    const socket = this.socketFactory(); this.activeSocket = socket;
+    const socket = this.socketFactory(); slot.socket = socket;
     const deadline = setTimeout(() => socket.close(), LIMITS.totalMs);
     try {
       let s = await this.broker.status(p);
       if (!snapshotMatches(s, p)) fail('BROKER_INTENT_MISMATCH');
+      const config = configFor(s, p);
+      if (!recovering) {
+        if (!configWindowOpen(config, this.now())) fail('OUTSIDE_CONFIG_WINDOW');
+        if (!Array.isArray(s.openContracts) || admit(config, s.openContracts.filter(x => x.intentId !== p.intentId))) fail('EXPOSURE_BLOCKED');
+        if ([...this.slots.keys()].filter(k => k !== p.intentId).length >= config.maxConcurrent) fail('EXPOSURE_BLOCKED');
+      }
       if (!recovering && (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'VALIDATING' ||
           s.otpAccountVerified !== true || s.requestHash ||
           s.administrativeAuthorizationActive !== true || !Number.isSafeInteger(s.administrativeValidUntil) ||
@@ -120,16 +135,16 @@ export class Executor {
         if (!/^[0-9]+$/.test(bought.contractId) || !Number.isSafeInteger(Number(bought.contractId)) ||
             Number(bought.contractId) <= 0) fail('INVALID_CONTRACT_EVIDENCE');
         clearTimeout(deadline);
-        this.startMonitor(p, hash, s.attemptId, socket, bought);
+        this.startMonitor(p, hash, s.attemptId, socket, bought, slot);
         return { code: 202, status: 'READ_ONLY_RECOVERY_STARTED' };
       }
       const websocketConnectedAt = this.now(), proposalRequestedAt = this.now();
-      const quote = await socket.rpc({ proposal: 1, amount: 0.5, basis: 'stake', contract_type: p.direction,
-        currency: 'USD', duration: 15, duration_unit: 'm', underlying_symbol: 'frx' + p.pair.replace('/','') }, 'proposal');
+      const quote = await socket.rpc({ proposal: 1, amount: p.stakeCents / 100, basis: 'stake', contract_type: p.direction,
+        currency: 'USD', duration: p.durationMinutes, duration_unit: 'm', underlying_symbol: 'frx' + p.pair.replace('/','') }, 'proposal');
       const q = quote.proposal;
-      const quoteMetrics = evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,probability:s.decisionProbability,requiredEdge:s.requiredEdge},this.now(),this.now());
+      const quoteMetrics = evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,stakeCents:p.stakeCents,durationMinutes:p.durationMinutes,probability:s.decisionProbability,requiredEdge:s.requiredEdge,window:config.window},this.now(),this.now());
       if (!q || typeof q.id !== 'string' || !q.id || q.id.startsWith('RWQ1:') || q.id.length > 128 ||
-          cents(q.ask_price) !== 50 || cents(q.payout) <= 50 || !Number.isFinite(q.spot_time) ||
+          cents(q.ask_price) !== p.stakeCents || cents(q.payout) <= p.stakeCents || !Number.isFinite(q.spot_time) ||
           q.spot_time * 1000 > this.now() || this.now() - q.spot_time * 1000 > 30000 ||
           typeof s.decisionProbability !== 'number' || s.decisionProbability < 0 || s.decisionProbability > 1 ||
           typeof s.requiredEdge !== 'number' || s.requiredEdge < 0 || s.requiredEdge > 1 ||
@@ -137,7 +152,7 @@ export class Executor {
       validatePayload(p, this.accountId, this.now());
       if (!validAppId(s.appId)) fail('INVALID_APP_ID');
       if (this.killed) fail('KILL_SWITCH_ACTIVE');
-      const preBuy = { ...identityAudit,proposalId:q.id,appId:s.appId,pair:p.pair,direction:p.direction,stakeCents:50,
+      const preBuy = { ...identityAudit,proposalId:q.id,appId:s.appId,pair:p.pair,direction:p.direction,stakeCents:p.stakeCents,configHash:config.configHash,configVersion:config.configVersion,intelligenceVersion:config.intelligenceVersion,
         shortcode:typeof q.shortcode==='string'?q.shortcode:null,quoteAskCents:cents(q.ask_price),quotePayoutCents:cents(q.payout),
         signalTimestamp:p.decisionAt,websocketConnectedAt,proposalRequestedAt,proposalReceivedAt:this.now(),buyRequestedAt:this.now(),
         quoteStartEpoch:quoteMetrics.officialStart,quoteExpirationEpoch:quoteMetrics.officialExpiration,
@@ -154,7 +169,7 @@ export class Executor {
          s.administrativeAuthorizationActive !== true || !Number.isSafeInteger(s.administrativeValidUntil) ||
          s.administrativeValidUntil <= this.now() || p.validUntil > s.administrativeValidUntil) fail('D1_RESERVATION_BLOCKED');
       // The durable broker atomically marks SUBMITTING and stores hash/nonce/attempt before any buy.
-      evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,probability:s.decisionProbability,requiredEdge:s.requiredEdge},quoteMetrics.receivedAt,this.now());
+      evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,stakeCents:p.stakeCents,durationMinutes:p.durationMinutes,probability:s.decisionProbability,requiredEdge:s.requiredEdge,window:config.window},quoteMetrics.receivedAt,this.now());
       consumed = true; // Claim response loss may hide a committed permanent send marker.
       const claim = await this.broker.claim(p, hash, nonce, attemptId, preBuy);
       if (claim.granted !== true || claim.requestHash !== hash || claim.attemptId !== attemptId || claim.intentId !== p.intentId)
@@ -169,44 +184,47 @@ export class Executor {
       if(this.killed)fail('SEND_ABORTED_AFTER_CLAIM');
       // The final status read can cross either deadline or the 17:00 BRT boundary.
       validatePayload(p,this.accountId,this.now());
-      evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,probability:s.decisionProbability,requiredEdge:s.requiredEdge},quoteMetrics.receivedAt,this.now());
+      evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,stakeCents:p.stakeCents,durationMinutes:p.durationMinutes,probability:s.decisionProbability,requiredEdge:s.requiredEdge,window:config.window},quoteMetrics.receivedAt,this.now());
       const buyRequestedAt=this.now();
-      const ack = await socket.rpc({ buy: q.id, price: 0.5 }, 'buy');
+      const ack = await socket.rpc({ buy: q.id, price: p.stakeCents / 100 }, 'buy');
       const {quoteStartEpoch,quoteExpirationEpoch,...financialEvidence}=preBuy;
-      bought = { ...financialEvidence,...buyEvidence(ack, p, q.id),buyRequestedAt,buyAcknowledgedAt:this.now() };
+      bought = { ...financialEvidence,...buyEvidence(ack, p, q.id),durationSeconds:p.durationMinutes*60,buyRequestedAt,buyAcknowledgedAt:this.now() };
       // Official Deriv buy_response.schema.json omits expiry_time (confirmed in proposal_open_contract)
       // and buy.start_time may legitimately advance within the 30s quote freshness window; duration (900s) and payout never relax.
       const ackShift = bought.startTime !== undefined ? bought.startTime - quoteStartEpoch : null;
       if (bought.demoPayoutCents !== quoteMetrics.payoutCents ||
           (bought.startTime !== undefined && (ackShift < 0 || ackShift > 30)) ||
-          (bought.expiration !== undefined && (bought.startTime === undefined || bought.expiration - bought.startTime !== 900)))
+          (bought.expiration !== undefined && (bought.startTime === undefined || bought.expiration - bought.startTime !== p.durationMinutes * 60)))
         fail('ACK_QUOTE_PARITY_FAILURE');
       bought.latencies=latencyMetrics(bought);
-      const identified = bought.buyTransactionId && bought.buyPriceCents===50 && !bought.evidenceErrors.length;
+      const identified = bought.buyTransactionId && bought.buyPriceCents===p.stakeCents && !bought.evidenceErrors.length;
       await this.broker.event(p, hash, attemptId, identified?'BUY_CONFIRMED':'EXECUTION_STATUS_UNKNOWN', bought);
       clearTimeout(deadline);
-      this.startMonitor(p, hash, attemptId, socket, bought);
+      this.startMonitor(p, hash, attemptId, socket, bought, slot);
       return { code: 202, status: identified ? 'BUY_CONFIRMED' : 'BUY_IDENTIFIED_DETAILS_PENDING' };
     } catch {
       this.faults++;
       if (consumed || recovering) {
+        // Unknown result: never resend; new buys stop until the official state is reconciled.
+        if (consumed) this.reconcileRequired = true;
         await this.broker.event(p, hash, attemptId, 'EXECUTION_STATUS_UNKNOWN', bought || {}).catch(() => {});
-        if (bought?.contractId) this.startMonitor(p,hash,attemptId,socket,bought);
+        if (bought?.contractId) this.startMonitor(p,hash,attemptId,socket,bought,slot);
         return { code: 409, status: 'EXECUTION_STATUS_UNKNOWN' };
       }
       await this.broker.abandonUnsent(p).catch(()=>{});
       return { code: 423, status: 'EXECUTOR_BLOCKED' };
     } finally {
       clearTimeout(deadline);
-      if (!this.monitor) { socket.close(); this.activeSocket = null; }
+      if (!slot.monitor) { socket.close(); slot.socket = null; }
     }
   }
-  startMonitor(p, hash, attemptId, socket, bought) {
-    this.monitor = this.follow(p, hash, attemptId, socket, bought).catch(async () => {
+  startMonitor(p, hash, attemptId, socket, bought, slot = { monitor: null }) {
+    this.slots.set(p.intentId, slot);
+    slot.monitor = this.follow(p, hash, attemptId, socket, bought).catch(async () => {
       this.faults++;
       await this.broker.event(p,hash,attemptId,'EXECUTION_STATUS_UNKNOWN',bought).catch(()=>{});
     })
-      .finally(() => { socket.close(); this.monitor = null; this.busy = false; this.activeSocket = null; });
+      .finally(() => { socket.close(); slot.monitor = null; this.slots.delete(p.intentId); });
   }
   async follow(p, hash, attemptId, socket, bought) {
     const start = this.now();
@@ -225,6 +243,7 @@ export class Executor {
         if(balance.balance?.loginid!==p.accountId || balance.balance?.currency!=='USD')fail('DEMO_IDENTITY_NOT_PROVEN');
         reconciliation.balanceAfterSettlementCents=cents(balance.balance.balance);
         await this.broker.event(p,hash,attemptId,'RECONCILED',reconciliation);
+        this.reconcileRequired = false; // database still blocks while any other contract is unknown
         return;
       }
       await this.wait(5000);

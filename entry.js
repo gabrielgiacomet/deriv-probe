@@ -1,11 +1,15 @@
 import { Worker } from 'node:worker_threads';
 import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD, validatePayload } from './protocol.js';
 
-let worker = null, pending = null, workerFailed = false, readers = 0;
+// V16: several execute/recover requests may be in flight; each is routed by its own id.
+const MAX_INFLIGHT = 10;
+let worker = null, workerFailed = false, readers = 0;
+const pendings = new Map();
 const controls = new Map();
 function stopWorker() {
   workerFailed = true;
-  if (pending) { pending.resolve({ code: 409, status: 'EXECUTION_STATUS_UNKNOWN' }); pending = null; }
+  for (const p of pendings.values()) p.resolve({ code: 409, status: 'EXECUTION_STATUS_UNKNOWN' });
+  pendings.clear();
   for (const p of controls.values()) p.resolve({code:409,status:'KILL_PERSISTENCE_UNKNOWN'});
   controls.clear();
   worker = null; // Never automatically restart/replay a potentially sent command.
@@ -20,8 +24,8 @@ function boot() {
   worker.on('message', m => {
     const control=controls.get(m.id);
     if(control){controls.delete(m.id);control.resolve(m.result);return;}
-    if (!pending || m.id !== pending.id) return;
-    const p = pending; pending = null; p.resolve(m.result);
+    const p = pendings.get(m.id); if (!p) return;
+    pendings.delete(m.id); p.resolve(m.result);
   });
   worker.on('error', stopWorker); worker.on('exit', stopWorker);
   return worker;
@@ -55,7 +59,7 @@ export async function handleDemo(req, res) {
     req.resume(); respond(res,401,'AUTHENTICATION_FAILED'); return true;
   }
   const isControl = path === '/demo/kill' || path === '/demo/diagnostic' || path === '/demo/session-diagnostic';
-  if (readers >= 2 || (isControl ? controls.size > 0 : pending)) { req.resume(); respond(res,429,'EXECUTOR_BUSY'); return true; }
+  if (readers >= MAX_INFLIGHT + 2 || (isControl ? controls.size > 0 : pendings.size >= MAX_INFLIGHT)) { req.resume(); respond(res,429,'EXECUTOR_BUSY'); return true; }
   readers++;
   let signing;
   try {
@@ -71,18 +75,18 @@ export async function handleDemo(req, res) {
       catch{respond(res,423,'BUY_DISABLED',signing);return true;}
       // Executor verifies the durable consumed hash before opening a read-only recovery socket.
     }
-    if (pending && !isControl) { respond(res,429,'EXECUTOR_BUSY',signing); return true; }
+    if (pendings.size >= MAX_INFLIGHT && !isControl) { respond(res,429,'EXECUTOR_BUSY',signing); return true; }
     const w = boot(); if (!w) { respond(res,503,'EXECUTOR_CIRCUIT_OPEN',signing); return true; }
     const id = newId();
     const result = await new Promise(resolve => {
-      const timer = setTimeout(() => { if (pending?.id === id) { pending = null; resolve({ code:409,status:'EXECUTION_STATUS_UNKNOWN' }); } }, LIMITS.totalMs + 1000);
+      const timer = setTimeout(() => { if (pendings.has(id)) { pendings.delete(id); resolve({ code:409,status:'EXECUTION_STATUS_UNKNOWN' }); } }, LIMITS.totalMs + 1000);
       const item = { id, resolve: r => { clearTimeout(timer); resolve(r); } };
       if(isControl) {
         clearTimeout(timer);
         const timeoutResult = path === '/demo/diagnostic' ? { code:503,status:'DIAGNOSTIC_TIMEOUT' } : { code:409,status:'KILL_PERSISTENCE_UNKNOWN' };
         const controlTimer=setTimeout(()=>{controls.delete(id);resolve(timeoutResult);},LIMITS.totalMs);
         controls.set(id,{resolve:r=>{clearTimeout(controlTimer);resolve(r);}});
-      } else pending = item;
+      } else pendings.set(id, item);
       w.postMessage({ id, request: { method:'POST',path,headers: req.headers,raw } });
     });
     respond(res,result.code,path === '/demo/session-diagnostic' ? result : result.status,signing);
