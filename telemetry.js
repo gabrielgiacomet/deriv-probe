@@ -6,10 +6,14 @@ export const EVIDENCE_FIELDS = Object.freeze(['proposalId','contractId','buyTran
   'demoEntryPrice','demoBarrier','officialExitSpot','settlementTransactionId','sellPriceCents','pnlCents','settledAt',
   'statementBuyCents','statementSellCents','statementBuyId','statementSellId','externalActivity','paperTradeId','decisionId',
   'paperEntryPrice','paperBarrier','paperExpiration','paperPayoutCents','paperEntryPriceSource','paperQuotedAskCents',
-  'paperStakeCents','paperReturnOnStake','paperProbability','paperEconomicEdge','balanceAfterSettlementCents','officialResult','latencies']);
+  'paperStakeCents','paperReturnOnStake','paperProbability','paperEconomicEdge','balanceAfterSettlementCents','officialResult','latencies',
+  'durationSeconds','configHash','configVersion','intelligenceVersion']);
 export function safeEvidence(value) {
   if(!value || typeof value!=='object' || Array.isArray(value) || Object.keys(value).some(k=>!EVIDENCE_FIELDS.includes(k)) ||
       JSON.stringify(value).length>7000)fail('INVALID_TELEMETRY');
+  if(value.configHash!==undefined && (typeof value.configHash!=='string'||!/^[a-f0-9]{64}$/.test(value.configHash)))fail('INVALID_TELEMETRY');
+  if(value.configVersion!==undefined && (!Number.isSafeInteger(value.configVersion)||value.configVersion<1))fail('INVALID_TELEMETRY');
+  if(value.durationSeconds!==undefined && (!Number.isSafeInteger(value.durationSeconds)||value.durationSeconds<60||value.durationSeconds>86400))fail('INVALID_TELEMETRY');
   // Every nested value has a narrow shape; no arbitrary provider body, token, URL or error message.
   if(value.externalActivity && (!Array.isArray(value.externalActivity)||value.externalActivity.some(t=>
     Object.keys(t).some(k=>!['transactionId','actionType','amountCents'].includes(k)) ||

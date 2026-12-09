@@ -1,5 +1,10 @@
 import { Worker } from 'node:worker_threads';
-import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD, validatePayload } from './protocol.js';
+import { readFileSync } from 'node:fs';
+import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD, validatePayload, sha } from './protocol.js';
+
+// Runtime identity of the fourteen shipped sources; no credentials or collector files are read.
+const SOURCE_FILES=['broker-client.js','demo-socket.js','economics.js','entry.js','evidence.js','executor.js','operational-config.js','protocol.js','read-only-session.js','server.js','session-context.js','telemetry.js','worker-runtime.js','worker.js'];
+const PACKAGE_HASH=sha(SOURCE_FILES.map(f=>`${f}:${sha(readFileSync(new URL(f,import.meta.url)))}`).sort().join('\n'));
 
 // V16: several execute/recover requests may be in flight; each is routed by its own id.
 const MAX_INFLIGHT = 10;
@@ -44,7 +49,7 @@ async function readBody(req) {
 }
 function respond(res, code, status, signing) {
   const data = typeof status === 'object' ? Object.fromEntries(Object.entries(status).filter(([key]) => ['status','contextId','accountId','currency','balanceCents','DEMO_EXECUTION','operationalEffect'].includes(key))) : {status};
-  const body = JSON.stringify({build:BUILD,...data,BUY_ENABLED,REAL_EXECUTION:false});
+  const body = JSON.stringify({build:BUILD,packageHash:PACKAGE_HASH,accountId:process.env.DERIV_D1_DEMO_ACCOUNT_ID,...data,BUY_ENABLED,REAL_EXECUTION:false});
   res.statusCode = code; res.setHeader('content-type','application/json'); res.setHeader('cache-control','no-store');
   if (signing) res.setHeader('x-d1-signature', signature(signing.secret, 'RESPONSE', signing.path, signing.ts, signing.nonce, body));
   res.end(body);

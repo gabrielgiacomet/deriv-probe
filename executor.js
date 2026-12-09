@@ -132,8 +132,15 @@ export class Executor {
       const identityAudit = identityEvidence(identity.balance, s.sessionBinding, p, this.now());
       if (recovering) {
         bought = s.evidence?.contractId ? s.evidence : await recoverEvidence(socket,s,p);
+        bought = { ...bought, ...identityAudit, durationSeconds:p.durationMinutes*60 };
         if (!/^[0-9]+$/.test(bought.contractId) || !Number.isSafeInteger(Number(bought.contractId)) ||
             Number(bought.contractId) <= 0) fail('INVALID_CONTRACT_EVIDENCE');
+        if(s.status==='SETTLED'){
+          const statement=await readStatement(socket,bought.startTime-60,bought.expiration+120);
+          const reconciliation=reconciliationEvidence(statement,bought,p.accountId);
+          await this.broker.event(p,hash,s.attemptId,'RECONCILED',reconciliation);
+          return {code:200,status:'READ_ONLY_RECONCILED'};
+        }
         clearTimeout(deadline);
         this.startMonitor(p, hash, s.attemptId, socket, bought, slot);
         return { code: 202, status: 'READ_ONLY_RECOVERY_STARTED' };
