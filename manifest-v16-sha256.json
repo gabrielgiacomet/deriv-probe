@@ -1,0 +1,23 @@
+{
+ "build": "DERIV_D1_RAILWAY_V16_CONTINUOUS_DEMO",
+ "packageHash": "b93bbbbf6fabef6a1756e6cf8e5851e6b03244bf9c460a55b3f57b133eb6b2c8",
+ "files": {
+  "broker-client.js": "f7fcce749706d408064af7cc38b65bb03b3da74b912b6ce56d5cb6fdf0db5c79",
+  "demo-socket.js": "db1ea93084478f598ad4c3d209ad3f82ddda1fb0a20f8ae5709f649fe5ec4435",
+  "economics.js": "315017b592d7c4104b4c7fa4527ed73c5c428ee65decbf7486decfa04b5c72c4",
+  "entry.js": "0287f38d9520bdb3f6f6281c2137b0ad9caee3478a53ca5fb975d7aec18e2538",
+  "evidence.js": "bd1075d28b3a6eb1114d0a102406013260aa78771f5ac00bc257364b5aae2f64",
+  "executor.js": "f70f7a2f6fc36d4f9028787d05c57561b6cb0082f3f0e529279122d7a23ff87e",
+  "operational-config.js": "358b74d709d76dc6af452b8acdf90b1a68b213cb842dda7752a63ec4b5372494",
+  "protocol.js": "42e5294a0e8ed55859222f35014d81d297f4ceb88daba0e1333af63405d5a80f",
+  "read-only-session.js": "9ea415cd701f3e2c8b175929c69cad40f64ca432e56972952cc28a28139f31d2",
+  "server.js": "70d293f9a5d8ca9f515071f32f171106310b211a1806eeed1bf1e2c83369b41b",
+  "session-context.js": "ad0f1b897c1803d1ef4c88733070439177a658021a22b68d03fedccf4e6cb4bd",
+  "telemetry.js": "0d532c854d4cb75824d1c44450ca434ad98a4caf0540d917b793d09af0185de6",
+  "worker-runtime.js": "ba47a49240a9f1f1afc253cd9536bf0d93fb1c826c3d670a501b17eddeddfe42",
+  "worker.js": "76a81f986331936ca9809f30ece6ea94ad6f7e03f6b6d8823f274cac7dd9d728"
+ },
+ "REAL_EXECUTION": false,
+ "previousPackageHash": "d442bb16249d12a8d26d3ae449a18576b4556758196eed57f93f9f017235b3dc",
+ "revision": "V16_REV1_CIRCUIT_CLASSIFICATION"
+}

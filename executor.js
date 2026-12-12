@@ -4,6 +4,21 @@ import { ackEvidence, identityEvidence, contractEvidence, readStatement, recover
 import { latencyMetrics } from './telemetry.js';
 import { validateConfig, configWindowOpen, admit, INFRASTRUCTURE_SLOT_LIMIT } from './operational-config.js';
 
+// Outcome classes (V16 REV1). Only codes proven pre-send and benign are listed; anything unknown is TECHNICAL.
+export const FAULT_LIMIT = 3;
+export const BENIGN_REJECTIONS = Object.freeze(['INSUFFICIENT_ECONOMIC_EDGE','EXPOSURE_BLOCKED','OUTSIDE_CONFIG_WINDOW']);
+export const INTEGRITY_VIOLATIONS = Object.freeze(['BROKER_INTENT_MISMATCH','CONFIG_INTENT_MISMATCH','RECOVERY_NOT_BOUND',
+  'ACK_QUOTE_PARITY_FAILURE','ACK_INTEGRITY_REQUIRES_HUMAN_REVIEW','DEMO_IDENTITY_NOT_PROVEN','STATEMENT_PARITY_FAILURE','INVALID_APP_ID','UNKNOWN_CONTRACT_PENDING_RECONCILIATION']);
+// Phase-aware: a rejection is benign only before any claim/send and outside recovery.
+export function classifyOutcome(code, { consumed, recovering }) {
+  if (consumed || recovering) return 'UNCERTAIN_EXECUTION';
+  if (INTEGRITY_VIOLATIONS.includes(code)) return 'INTEGRITY_VIOLATION';
+  if (BENIGN_REJECTIONS.includes(code)) return 'ECONOMIC_REJECTION';
+  return 'TECHNICAL_FAILURE';
+}
+const num = v => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+const centsOrNull = v => { try { return v === undefined || v === null ? null : cents(v); } catch { return null; } };
+
 function snapshotMatches(s, p) {
   return s.authorizationId === p.authorizationId && s.intentId === p.intentId && s.accountId === p.accountId &&
     s.environment === 'DERIV_DEMO' && s.pair === p.pair && s.direction === p.direction &&
@@ -54,6 +69,7 @@ export class Executor {
     this.enabled = enabled; this.now = now; this.wait = wait; this.slots = new Map(); this.killed = false; this.faults = 0;
     this.diagnosticFaults = 0;
     this.reconcileRequired = false;
+    this.log = (e) => { try { console.log(JSON.stringify({ d1Telemetry: 'V16_REV1', ...e })); } catch {} };
   }
   kill() { this.killed = true; } // Does not close an already-bought contract's read-only monitoring.
   async handle({ method, path, headers, raw }) {
@@ -69,6 +85,10 @@ export class Executor {
             diag.accountId !== this.accountId || diag.BUY_ENABLED !== false ||
             diag.DEMO_EXECUTION !== false || diag.REAL_EXECUTION !== false ||
             diag.operationalEffect !== 'ZERO') fail('BROKER_DIAGNOSTIC_MISMATCH');
+        // Controlled recovery: authenticated, non-financial round trip proves broker/DB health;
+        // never clears kill, pending reconciliation or a busy slot (time alone never resets).
+        if (this.faults > 0 && !this.killed && !this.reconcileRequired && this.slots.size === 0) {
+          this.log({ event: 'CIRCUIT_RECOVERED', faultsBefore: this.faults }); this.faults = 0; }
         return { code: 200, status: 'BIDIRECTIONAL_HMAC_VERIFIED' };
       }
       if (path === '/demo/kill') {
@@ -84,7 +104,7 @@ export class Executor {
       await this.broker.replay(nonce, Number(headers['x-d1-timestamp']), path);
       if (this.slots.has(p.intentId)) return { code: 409, status: 'DUPLICATE_INTENT' };
       if (this.slots.size >= INFRASTRUCTURE_SLOT_LIMIT) return { code: 429, status: 'EXECUTOR_BUSY' };
-      if (path === '/demo/execute' && (this.killed || this.faults >= 3 || this.reconcileRequired)) return { code: 423, status: 'EXECUTOR_CIRCUIT_OPEN' };
+      if (path === '/demo/execute' && (this.killed || this.faults >= FAULT_LIMIT || this.reconcileRequired)) return { code: 423, status: 'EXECUTOR_CIRCUIT_OPEN' };
       const slot = { intentId: p.intentId, monitor: null, socket: null };
       this.slots.set(p.intentId, slot);
       try { return await this.run(p, nonce, path === '/demo/recover', slot); }
@@ -109,16 +129,21 @@ export class Executor {
   async run(p, nonce, recovering, slot = { monitor: null, socket: null }) {
     const hash = intentHash(p);
     let attemptId = newId();
-    let consumed = false, bought = null;
+    let consumed = false, bought = null, s = null, quote = null, phase = 'STATUS';
+    const t0 = this.now();
     const socket = this.socketFactory(); slot.socket = socket;
     const deadline = setTimeout(() => socket.close(), LIMITS.totalMs);
     try {
-      let s = await this.broker.status(p);
+      s = await this.broker.status(p);
       if (!snapshotMatches(s, p)) fail('BROKER_INTENT_MISMATCH');
       const config = configFor(s, p);
       if (!recovering) {
         if (!configWindowOpen(config, this.now())) fail('OUTSIDE_CONFIG_WINDOW');
-        if (!Array.isArray(s.openContracts) || admit(config, s.openContracts.filter(x => x.intentId !== p.intentId))) fail('EXPOSURE_BLOCKED');
+        if (!Array.isArray(s.openContracts)) fail('BROKER_INVALID_RESPONSE');
+        const blockReason = admit(config, s.openContracts.filter(x => x.intentId !== p.intentId));
+        // An unknown contract is a critical state, never a benign exposure rejection.
+        if (blockReason === 'UNKNOWN_CONTRACT_PENDING_RECONCILIATION') fail('UNKNOWN_CONTRACT_PENDING_RECONCILIATION');
+        if (blockReason) fail('EXPOSURE_BLOCKED');
         if ([...this.slots.keys()].filter(k => k !== p.intentId).length >= config.maxConcurrent) fail('EXPOSURE_BLOCKED');
       }
       if (!recovering && (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'VALIDATING' ||
@@ -146,7 +171,7 @@ export class Executor {
         return { code: 202, status: 'READ_ONLY_RECOVERY_STARTED' };
       }
       const websocketConnectedAt = this.now(), proposalRequestedAt = this.now();
-      const quote = await socket.rpc({ proposal: 1, amount: p.stakeCents / 100, basis: 'stake', contract_type: p.direction,
+      phase = 'PROPOSAL'; quote = await socket.rpc({ proposal: 1, amount: p.stakeCents / 100, basis: 'stake', contract_type: p.direction,
         currency: 'USD', duration: p.durationMinutes, duration_unit: 'm', underlying_symbol: 'frx' + p.pair.replace('/','') }, 'proposal');
       const q = quote.proposal;
       const quoteMetrics = evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,stakeCents:p.stakeCents,durationMinutes:p.durationMinutes,probability:s.decisionProbability,requiredEdge:s.requiredEdge,window:config.window},this.now(),this.now());
@@ -169,6 +194,7 @@ export class Executor {
         paperEntryPriceSource:s.paper?.entryPriceSource ?? null,paperQuotedAskCents:s.paper?.quotedAskCents ?? null,
         paperStakeCents:s.paper?.stakeCents ?? null,paperReturnOnStake:s.paper?.returnOnStake ?? null,
         paperProbability:s.paper?.probability ?? null,paperEconomicEdge:s.paper?.economicEdge ?? null };
+      phase = 'RESERVATION';
       const reserved = await this.broker.reservePreflight(p,quoteMetrics);
       if(reserved.reserved !== true || reserved.intentId !== p.intentId) fail('D1_RESERVATION_BLOCKED');
       s = await this.broker.status(p);
@@ -177,7 +203,7 @@ export class Executor {
          s.administrativeValidUntil <= this.now() || p.validUntil > s.administrativeValidUntil) fail('D1_RESERVATION_BLOCKED');
       // The durable broker atomically marks SUBMITTING and stores hash/nonce/attempt before any buy.
       evaluateProposal(quote,{pair:p.pair,direction:p.direction,decisionAt:p.decisionAt,stakeCents:p.stakeCents,durationMinutes:p.durationMinutes,probability:s.decisionProbability,requiredEdge:s.requiredEdge,window:config.window},quoteMetrics.receivedAt,this.now());
-      consumed = true; // Claim response loss may hide a committed permanent send marker.
+      phase = 'CLAIM'; consumed = true; // Claim response loss may hide a committed permanent send marker.
       const claim = await this.broker.claim(p, hash, nonce, attemptId, preBuy);
       if (claim.granted !== true || claim.requestHash !== hash || claim.attemptId !== attemptId || claim.intentId !== p.intentId)
         return { code: 409, status: 'ALREADY_CONSUMED' };
@@ -209,8 +235,22 @@ export class Executor {
       clearTimeout(deadline);
       this.startMonitor(p, hash, attemptId, socket, bought, slot);
       return { code: 202, status: identified ? 'BUY_CONFIRMED' : 'BUY_IDENTIFIED_DETAILS_PENDING' };
-    } catch {
-      this.faults++;
+    } catch (e) {
+      const code = typeof e?.message === 'string' && /^[A-Z0-9_]{3,64}$/.test(e.message) ? e.message : 'UNCLASSIFIED_ERROR';
+      const cls = classifyOutcome(code, { consumed, recovering });
+      const faultsBefore = this.faults;
+      if (cls !== 'ECONOMIC_REJECTION') this.faults++;
+      const q = quote?.proposal, ask = centsOrNull(q?.ask_price), pay = centsOrNull(q?.payout);
+      const prob = num(s?.decisionProbability), req = num(s?.requiredEdge);
+      const demoBe = ask && pay ? ask / pay : null, demoEdge = prob !== null && demoBe !== null ? prob - demoBe : null;
+      const paperBe = num(s?.paper?.quotedAskCents) && num(s?.paper?.payoutCents) ? s.paper.quotedAskCents / s.paper.payoutCents : null;
+      this.log({ event: 'ATTEMPT_ENDED', outcome: cls, code, phase, decisionId: s?.decisionId ?? null, intentId: p.intentId,
+        pair: p.pair, direction: p.direction, probability: prob, paperAskCents: num(s?.paper?.quotedAskCents), paperPayoutCents: num(s?.paper?.payoutCents),
+        paperBreakEven: paperBe, paperEdge: num(s?.paper?.economicEdge), requiredEdge: req, demoAskCents: ask, demoPayoutCents: pay,
+        demoBreakEven: demoBe, demoEdge, edgeGap: demoEdge !== null && req !== null ? demoEdge - req : null,
+        latencyDecisionToExecutorMs: Number.isSafeInteger(p.decisionAt) ? t0 - p.decisionAt : null,
+        latencyExecutorToProposalMs: quote ? this.now() - t0 : null, faultsBefore, faultsAfter: this.faults,
+        circuitOpenBefore: faultsBefore >= FAULT_LIMIT, circuitOpenAfter: this.faults >= FAULT_LIMIT });
       if (consumed || recovering) {
         // Unknown result: never resend; new buys stop until the official state is reconciled.
         if (consumed) this.reconcileRequired = true;
@@ -218,8 +258,15 @@ export class Executor {
         if (bought?.contractId) this.startMonitor(p,hash,attemptId,socket,bought,slot);
         return { code: 409, status: 'EXECUTION_STATUS_UNKNOWN' };
       }
-      await this.broker.abandonUnsent(p).catch(()=>{});
-      return { code: 423, status: 'EXECUTOR_BLOCKED' };
+      try { await this.broker.abandonUnsent(p); }
+      catch {
+        // Never silent: a reservation that could not be released is a technical fault and stays visible.
+        if (cls === 'ECONOMIC_REJECTION') this.faults++;
+        this.log({ event: 'RESERVATION_RELEASE_FAILED', intentId: p.intentId, code, faultsAfter: this.faults });
+        return { code: 503, status: 'RESERVATION_RELEASE_FAILED' };
+      }
+      if (cls === 'ECONOMIC_REJECTION') return { code: 409, status: 'REJECTED_' + code };
+      return { code: 423, status: cls === 'INTEGRITY_VIOLATION' ? 'INTEGRITY_BLOCKED' : 'EXECUTOR_BLOCKED' };
     } finally {
       clearTimeout(deadline);
       if (!slot.monitor) { socket.close(); slot.socket = null; }
