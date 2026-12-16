@@ -67,19 +67,33 @@ export function contractEvidence(c, bought, p) {
 }
 
 export const STATEMENT_LIMIT = 25, STATEMENT_MAX_PAGES = 8;
+// Offset pagination, newest first. While it is being read new rows can enter at the top, which pushes older rows down:
+// the next page then starts by repeating the LAST rows of what was already read. That, and only that, is a legitimate
+// page overlap (same transaction id, same content, same order, at the start of the page). Anything else that repeats a
+// transaction id is financial duplicity and is never deduplicated away:
+//   - the same id twice inside one page,
+//   - a repeated id after a new row of the page, or repeating a row that is not at the tail of what was read,
+//   - the same id with a different content (STATEMENT_CHANGED_DURING_PAGINATION).
 export async function readStatement(socket, from, to) {
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to || to-from>7200) fail('INVALID_STATEMENT_WINDOW');
-  const rows = [], seen = new Map();
+  const rows = [], seen = new Map(); let overlapRows = 0;
   for (let page=0;page<STATEMENT_MAX_PAGES;page++) {
     const m = await socket.rpc({statement:1,limit:STATEMENT_LIMIT,offset:page*STATEMENT_LIMIT,description:1,date_from:from,date_to:to},'statement');
     const tx=m.statement?.transactions;
     if(!Array.isArray(tx)||tx.length>STATEMENT_LIMIT)fail('STATEMENT_UNAVAILABLE');
-    for(const t of tx) {
-      const id=officialId(t.transaction_id), encoded=JSON.stringify(t);
-      if(seen.has(id)&&seen.get(id)!==encoded)fail('STATEMENT_CHANGED_DURING_PAGINATION');
-      if(!seen.has(id)){seen.set(id,encoded);rows.push(t);}
+    const ids=tx.map(t=>officialId(t.transaction_id));
+    if(new Set(ids).size!==ids.length)fail('STATEMENT_DUPLICATE_TRANSACTION');
+    let overlap=0; while(overlap<ids.length&&seen.has(ids[overlap]))overlap++;
+    for(let k=0;k<ids.length;k++) {
+      const encoded=JSON.stringify(tx[k]);
+      if(k<overlap) {
+        if(seen.get(ids[k])!==encoded)fail('STATEMENT_CHANGED_DURING_PAGINATION');
+        if(officialId(rows[rows.length-overlap+k].transaction_id)!==ids[k])fail('STATEMENT_DUPLICATE_TRANSACTION');
+      } else if(seen.has(ids[k])) fail(seen.get(ids[k])!==encoded?'STATEMENT_CHANGED_DURING_PAGINATION':'STATEMENT_DUPLICATE_TRANSACTION');
     }
-    if(tx.length<STATEMENT_LIMIT)return {statement:{transactions:rows},complete:true,pages:page+1};
+    for(let k=overlap;k<ids.length;k++){seen.set(ids[k],JSON.stringify(tx[k]));rows.push(tx[k]);}
+    overlapRows+=overlap;
+    if(tx.length<STATEMENT_LIMIT)return {statement:{transactions:rows},complete:true,pages:page+1,overlapRows};
   }
   fail('STATEMENT_PAGE_LIMIT_REQUIRES_HUMAN_REVIEW'); // Partial scans never establish uniqueness.
 }

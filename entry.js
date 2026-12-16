@@ -2,8 +2,8 @@ import { Worker } from 'node:worker_threads';
 import { readFileSync } from 'node:fs';
 import { LIMITS, newId, authenticate, signature, BUY_ENABLED, BUILD, validatePayload, sha } from './protocol.js';
 
-// Runtime identity of the fourteen shipped sources; no credentials or collector files are read.
-const SOURCE_FILES=['broker-client.js','demo-socket.js','economics.js','entry.js','evidence.js','executor.js','operational-config.js','protocol.js','read-only-session.js','server.js','session-context.js','telemetry.js','worker-runtime.js','worker.js'];
+// Runtime identity of the sixteen shipped sources; no credentials or collector files are read.
+const SOURCE_FILES=['broker-client.js','demo-socket.js','economic-policy.js','economics.js','entry.js','evidence.js','executor.js','operational-config.js','persistent-session.js','protocol.js','read-only-session.js','server.js','session-context.js','telemetry.js','worker-runtime.js','worker.js'];
 const PACKAGE_HASH=sha(SOURCE_FILES.map(f=>`${f}:${sha(readFileSync(new URL(f,import.meta.url)))}`).sort().join('\n'));
 
 // V16: several execute/recover requests may be in flight; each is routed by its own id.

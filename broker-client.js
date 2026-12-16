@@ -36,6 +36,9 @@ export class BrokerClient {
       fail(result.status);
     }
     if (r.status === 409) {
+      // REV2: a SIGNED refusal proves the database rejected the command and committed nothing. It keeps its reason code.
+      if (result.status === 'FINANCIAL_COMMAND_BLOCKED') { const e = new Error('FINANCIAL_COMMAND_BLOCKED');
+        e.reason = typeof result.reason === 'string' && /^[A-Z0-9_]{3,80}$/.test(result.reason) ? result.reason : 'UNCLASSIFIED'; throw e; }
       if (result.status !== 'REPLAY_OR_TIMESTAMP_REJECTED') fail('BROKER_INVALID_RESPONSE');
       fail('REPLAY_OR_TIMESTAMP_REJECTED');
     }
@@ -50,6 +53,17 @@ export class BrokerClient {
   }
   reservePreflight(p, q) { return this.call('reserve_preflight', {intentId:p.intentId,sessionId:p.sessionId,quote:Object.fromEntries(['proposalId','askCents','payoutCents','receivedAt','proposalSpotTime','officialStart','officialExpiration'].map(k=>[k,q[k]]))}); }
   abandonUnsent(p) { return this.call('abandon_unsent',{intentId:p.intentId}); }
+  // REV2: replay registration + quote validation + reservation + claim in ONE database transaction (one round trip).
+  commit(p, hash, nonce, timestamp, attemptId, q, preBuy) {
+    return this.call('commit', { intentId: p.intentId, sessionId: p.sessionId, requestHash: hash, nonce, timestamp, attemptId,
+      accountId: p.accountId, pair: p.pair, direction: p.direction, stakeCents: p.stakeCents, durationMinutes: p.durationMinutes,
+      decisionAt: p.decisionAt, validUntil: p.validUntil, preBuy,
+      quote: Object.fromEntries(['proposalId','askCents','payoutCents','receivedAt','proposalSpotTime','officialStart','officialExpiration'].map(k => [k, q[k]])) });
+  }
+  // REV2: an unsent intent always ends with a durable reason and, when a quote was read, with what was evaluated.
+  close(p, detail) { return this.call('close', { intentId: p.intentId, ...detail }); }
+  // REV2.1: exact follow-up failure of ONE consumed contract. critical=true opens its durable hold in the database.
+  hold(p, hash, attemptId, detail) { return this.call('hold', { intentId: p.intentId, requestHash: hash, attemptId, ...detail }); }
   kill() { return this.call('kill',{}); }
   claim(p, hash, nonce, attemptId, preBuy) {
     return this.call('claim', { intentId: p.intentId, requestHash: hash, nonce, attemptId,

@@ -31,7 +31,9 @@ export function proposalRequest(decision) {
     currency: 'USD', duration: decision.durationMinutes, duration_unit: 'm', underlying_symbol: 'frx' + decision.pair.replace('/', '') };
 }
 
-export function evaluateProposal(message, decision, receivedAt, now = Date.now()) {
+// Structure, identity and freshness of one official Demo quote. The economic decision is NOT made here: it belongs
+// to the single versioned policy in economic-policy.js, which the database applies again before any reservation.
+export function validateQuote(message, decision, receivedAt, now = Date.now()) {
   const q = message?.proposal, echo = message?.echo_req, expected = proposalRequest(decision);
   if (message?.msg_type !== 'proposal' || message.error || !q || !echo ||
       Object.entries(expected).some(([key, value]) => echo[key] !== value) ||
@@ -43,16 +45,6 @@ export function evaluateProposal(message, decision, receivedAt, now = Date.now()
       !Number.isSafeInteger(q.date_start) || !Number.isSafeInteger(q.date_expiry) ||
       q.date_expiry - q.date_start !== decision.durationMinutes * 60 || q.date_start * 1000 > receivedAt ||
       receivedAt - q.date_start * 1000 > 30000 || q.date_expiry * 1000 <= now) fail('EXACT_DEMO_PROPOSAL_REQUIRED');
-  const askCents = cents(q.ask_price), payoutCents = cents(q.payout);
-  const probability = decision.probability, requiredEdge = decision.requiredEdge;
-  if (!Number.isFinite(probability) || probability < 0 || probability > 1 ||
-      !Number.isFinite(requiredEdge) || requiredEdge < 0 || requiredEdge > 1) fail('PROBABILITY_UNAVAILABLE');
-  const breakEvenProbability = askCents / payoutCents;
-  const edge = probability - breakEvenProbability;
-  if (edge < requiredEdge || probability * payoutCents - askCents <= 0) fail('INSUFFICIENT_ECONOMIC_EDGE');
-  return Object.freeze({ proposalId: q.id, askCents, payoutCents,
-    netReturnRatio: (payoutCents - askCents) / askCents, breakEvenProbability,
-    probability, economicEdgeProbability: edge, economicEdgePp: edge * 100,
-    expectedValueCents: probability * payoutCents - askCents,
+  return Object.freeze({ proposalId: q.id, askCents: cents(q.ask_price), payoutCents: cents(q.payout),
     receivedAt, proposalSpotTime: q.spot_time, officialStart: q.date_start, officialExpiration: q.date_expiry });
 }
