@@ -1,6 +1,7 @@
 import { validateQuote, proposalRequest } from './economics.js';
 import { evaluateParity, validatePolicy, ECONOMIC_REJECTIONS } from './economic-policy.js';
-import { RETRYABLE } from './persistent-session.js';
+import { RETRYABLE, UNANSWERED } from './persistent-session.js';
+import { RENEW_TRANSIENT } from './session-renewal.js';
 import { AUTHORIZATION, authenticate, validatePayload, intentHash, newId, LIMITS, cents, fail, validAppId } from './protocol.js';
 import { ackEvidence, identityEvidence, contractEvidence, readStatement, recoverEvidence } from './evidence.js';
 import { latencyMetrics } from './telemetry.js';
@@ -24,7 +25,13 @@ export const DIVERGENCE_CODES = Object.freeze(['STATEMENT_PARITY_FAILURE','STATE
 export const STATEMENT_UNRESOLVED_CODES = Object.freeze(['STATEMENT_PUBLICATION_TIMEOUT','STATEMENT_PAGE_LIMIT_REQUIRES_HUMAN_REVIEW']);
 export const holdKind = code => DIVERGENCE_CODES.includes(code) ? 'FINANCIAL_DIVERGENCE' : STATEMENT_UNRESOLVED_CODES.includes(code) ? 'STATEMENT_UNRESOLVED' : 'UNKNOWN_SITUATION';
 // A read-only poll of an open contract that fails this way is read again inside the monitor window (never a buy).
-export const FOLLOW_TRANSIENT = Object.freeze([...RETRYABLE, 'DERIV_INVALID_RESPONSE']);
+export const FOLLOW_TRANSIENT = Object.freeze([...new Set([...RETRYABLE, ...RENEW_TRANSIENT, 'DERIV_INVALID_RESPONSE'])]);
+// REV2.2: what one bounded read-only recovery attempt may end with and simply be tried again later (never a verdict).
+export const RECOVERY_RETRY = Object.freeze([...FOLLOW_TRANSIENT, 'MONITOR_TIMEOUT_REQUIRES_RECOVERY', 'EXECUTION_STATUS_UNKNOWN', 'STATEMENT_PUBLICATION_TIMEOUT', 'STATEMENT_INCOMPLETE', 'STATEMENT_UNAVAILABLE', 'ALTERNATE_EVIDENCE_INCONCLUSIVE']);
+// Contract states the database may already hold; an executor event never tries to move a contract backwards.
+const UNKNOWN_ALLOWED_FROM = Object.freeze(['SUBMITTING', 'BUY_CONFIRMED']);
+export const expiryOf = b => Number.isSafeInteger(b?.expiration) ? b.expiration
+  : Number.isSafeInteger(b?.startTime) && Number.isSafeInteger(b?.durationSeconds) ? b.startTime + b.durationSeconds : null;
 const codeOf = e => typeof e?.message === 'string' && /^[A-Z0-9_]{3,64}$/.test(e.message) ? e.message : 'UNCLASSIFIED_ERROR';
 const UUID = /^[a-f0-9-]{36}$/i;
 export const EXPOSURE_REASONS = Object.freeze(['MAX_CONCURRENT','MAX_EXPOSURE','DUPLICATE_DECISION']);
@@ -86,6 +93,28 @@ export function reconciliationEvidence(m, settled, accountId) {
       .map(t=>({transactionId:String(t.transaction_id),actionType:t.action_type,amountCents:cents(t.amount)})) };
 }
 
+// REV2.2 — independent official source for a contract that was ALREADY BOUGHT: the account statement. Used only when the
+// contract query itself stays unanswered after the expiry. It never guesses: the result is read only when the ledger shows
+// exactly one buy row and one sell row of this contract, the sell happened at or after the official expiry, and the sell
+// amount is exactly the contracted payout (WIN) or zero (LOSS). null = not published yet. Any other shape is
+// inconclusive: nothing is declared and the contract keeps being read.
+export function statementSettlement(m, bought, p) {
+  const tx = m?.statement?.transactions, expiry = expiryOf(bought);
+  if (!Array.isArray(tx)) fail('STATEMENT_UNAVAILABLE');
+  if (!bought?.contractId || !bought.buyTransactionId || !Number.isSafeInteger(bought.startTime) || expiry === null || !Number.isSafeInteger(bought.demoPayoutCents) ||
+      expiry - bought.startTime !== p.durationMinutes * 60) return null; // not enough official identity to read a result from the ledger
+  const rows = tx.filter(t => String(t.contract_id) === bought.contractId), buys = rows.filter(t => t.action_type === 'buy'), sells = rows.filter(t => t.action_type === 'sell');
+  if (rows.length !== buys.length + sells.length || buys.length > 1 || sells.length > 1) fail('ALTERNATE_EVIDENCE_INCONCLUSIVE');
+  if (buys.length !== 1 || sells.length !== 1) return null;
+  const buy = buys[0], sell = sells[0]; let buyCents, sellCents;
+  try { buyCents = cents(buy.amount); sellCents = cents(sell.amount); } catch { fail('ALTERNATE_EVIDENCE_INCONCLUSIVE'); }
+  if (String(buy.transaction_id) !== bought.buyTransactionId || buyCents !== -p.stakeCents || !/^[1-9][0-9]{0,18}$/.test(String(sell.transaction_id)) ||
+      !Number.isSafeInteger(sell.transaction_time) || sell.transaction_time < expiry || sell.transaction_time > expiry + LIMITS.statementSettleMaxLagS ||
+      ![0, bought.demoPayoutCents].includes(sellCents)) fail('ALTERNATE_EVIDENCE_INCONCLUSIVE');
+  return { ...bought, expiration: expiry, buyPriceCents: p.stakeCents, settlementTransactionId: String(sell.transaction_id), sellPriceCents: sellCents,
+    pnlCents: sellCents - p.stakeCents, settledAt: sell.transaction_time, officialResult: sellCents > p.stakeCents ? 'WIN' : 'LOSS', settlementSource: 'OFFICIAL_STATEMENT' };
+}
+
 // The per-intent OTP binding the application recorded (exact Demo account, issued moments ago). The socket identity
 // itself is proven by the persistent session when it connects and again periodically.
 export function bindingEvidence(binding, p, now) {
@@ -102,14 +131,17 @@ const int = v => Number.isSafeInteger(v) ? v : null;
 
 // enabled is injected ONLY by offline tests. The shipped worker always passes the build constant.
 export class Executor {
-  constructor({ secret, accountId, broker, socketFactory, session, enabled = false, now = Date.now, mono = () => performance.now(), wait = ms => new Promise(r => setTimeout(r, ms)) }) {
-    this.secret = secret; this.accountId = accountId; this.broker = broker; this.socketFactory = socketFactory; this.session = session;
-    this.enabled = enabled; this.now = now; this.mono = mono; this.wait = wait; this.slots = new Map(); this.killed = false; this.faults = 0;
+  constructor({ secret, accountId, broker, session, aux, renewer, enabled = false, now = Date.now, mono = () => performance.now(), random = Math.random, wait = ms => new Promise(r => setTimeout(r, ms)) }) {
+    this.secret = secret; this.accountId = accountId; this.broker = broker; this.session = session; this.aux = aux; this.renewer = renewer;
+    this.enabled = enabled; this.now = now; this.mono = mono; this.random = random; this.wait = wait; this.slots = new Map(); this.killed = false; this.faults = 0;
     this.diagnosticFaults = 0; this.nonces = new Map();
     // Critical reconciliation pendings, ONE ENTRY PER CONTRACT (intent). Never a single flag: reconciling contract B
     // removes only B. The durable authority is the database (deriv_v16_reconciliation_holds); this map only mirrors it.
     this.pending = new Map(); this.noted = new Set();
-    this.log = (e) => { try { console.log(JSON.stringify({ d1Telemetry: 'V16_REV2', ...e })); } catch {} };
+    // REV2.2: read-only recoveries the executor keeps trying by itself after a contract became of unknown result. They
+    // hold no execution slot, never buy and never reactivate anything; the authorization stays suspended meanwhile.
+    this.recoveries = new Map();
+    this.log = (e) => { try { console.log(JSON.stringify({ d1Telemetry: 'V16_REV2_2', ...e })); } catch {} };
   }
   get reconcileRequired() { return this.pending.size > 0; }
   // Mirrors the database holds carried by the signed snapshot. A local entry leaves only when a NEWER database reading
@@ -125,9 +157,7 @@ export class Executor {
   }
   phaseOf(bought, settled) {
     if (settled) return 'AFTER_SETTLEMENT'; if (!bought?.contractId) return 'BEFORE_BUY_CONFIRMATION';
-    // The buy acknowledgement may omit the expiry; start + the fixed duration is the same instant.
-    const expiry = Number.isSafeInteger(bought.expiration) ? bought.expiration
-      : Number.isSafeInteger(bought.startTime) && Number.isSafeInteger(bought.durationSeconds) ? bought.startTime + bought.durationSeconds : null;
+    const expiry = expiryOf(bought); // the buy acknowledgement may omit the expiry; start + the fixed duration is the same instant
     if (expiry === null) return 'UNKNOWN';
     return this.now() < expiry * 1000 ? 'BEFORE_EXPIRY' : 'AFTER_EXPIRY';
   }
@@ -136,6 +166,8 @@ export class Executor {
     const old = this.pending.get(p.intentId), kind = old?.kind === 'FINANCIAL_DIVERGENCE' ? old.kind : holdKind(code);
     this.pending.set(p.intentId, { contractId: bought?.contractId ?? null, kind, code, phase: this.phaseOf(bought, settled), recordedAt: old?.recordedAt ?? null });
   }
+  // Only THIS contract's pending is cleared, and never a proven divergence (that one needs the Admin's review in the database).
+  cleared(p) { if (this.pending.get(p.intentId)?.kind !== 'FINANCIAL_DIVERGENCE') this.pending.delete(p.intentId); }
   async reportHold(p, hash, attemptId, bought, code, settled) {
     const detail = { kind: holdKind(code), code, phase: this.phaseOf(bought, settled), critical: true, observedAt: this.now(), faults: this.faults,
       ...(Number.isSafeInteger(bought?.expiration) ? { expiration: bought.expiration } : {}) };
@@ -173,6 +205,19 @@ export class Executor {
     const t = this.now(); for (const [k, at] of this.nonces) if (t - at > LIMITS.nonceMemoryMs) this.nonces.delete(k);
     if (this.nonces.has(nonce)) return true; this.nonces.set(nonce, t); return false;
   }
+  backoff(n) { const base = LIMITS.monitorBackoffMs[Math.min(Math.max(n, 1) - 1, LIMITS.monitorBackoffMs.length - 1)]; return Math.round(base * (1 + this.random() * LIMITS.backoffJitter)); }
+  // Pre-warmed session (timer in the worker, or a test). The database decides whether a session may be issued at all
+  // (authorization active, kill switch off, window open, nothing pending); a refusal simply schedules the next try.
+  async keepWarm() {
+    const t = this.now();
+    if (this.aux.state === 'READY' && !this.recoveries.size && t - this.aux.lastUsedAt > LIMITS.auxIdleMs) this.aux.close();
+    if (!this.enabled || this.killed || this.faults >= FAULT_LIMIT || this.reconcileRequired) return 'BLOCKED';
+    if (this.session.state === 'READY') {
+      if (this.slots.size || t - this.session.identity.openedAt <= LIMITS.sessionMaxAgeMs) return 'READY';
+      this.session.close(); // an idle connection past its maximum age is replaced by a freshly issued one
+    }
+    try { await this.renewer.ensure(this.session, { purpose: 'WARM' }); return 'WARMED'; } catch (e) { return codeOf(e); }
+  }
   async handle({ method, path, headers, raw }) {
     if (method !== 'POST' || !['/demo/execute','/demo/recover','/demo/kill','/demo/diagnostic'].includes(path)) return { code: 405, status: 'METHOD_NOT_ALLOWED' };
     const receivedAt = this.now(), started = this.mono();
@@ -190,7 +235,7 @@ export class Executor {
         // Controlled recovery (REV1, unchanged): never clears kill, pending reconciliation or a busy slot.
         if (this.faults > 0 && !this.killed && !this.reconcileRequired && this.slots.size === 0) {
           this.log({ event: 'CIRCUIT_RECOVERED', faultsBefore: this.faults }); this.faults = 0; }
-        this.log({ event: 'DIAGNOSTIC', session: this.session?.status() ?? null, faults: this.faults, slots: this.slots.size });
+        this.log({ event: 'DIAGNOSTIC', session: this.session?.status() ?? null, aux: this.aux?.status() ?? null, faults: this.faults, slots: this.slots.size, recoveries: this.recoveries.size });
         return { code: 200, status: 'BIDIRECTIONAL_HMAC_VERIFIED' };
       }
       if (path === '/demo/kill') {
@@ -208,10 +253,12 @@ export class Executor {
       if (recovering) await this.broker.replay(nonce, Number(headers['x-d1-timestamp']), path);
       else { if (!snapshot) fail('INVALID_D1_INTENT'); if (this.seen(nonce)) return { code: 409, status: 'REPLAY_OR_TIMESTAMP_REJECTED' }; }
       if (this.slots.has(p.intentId)) return { code: 409, status: 'DUPLICATE_INTENT' };
+      // This very process is already recovering that contract read-only: the request only brings the next attempt forward.
+      if (this.recoveries.has(p.intentId)) { if (recovering) this.recoveries.get(p.intentId).kick?.(); return { code: 409, status: 'DUPLICATE_INTENT' }; }
       if (this.slots.size >= INFRASTRUCTURE_SLOT_LIMIT) return { code: 429, status: 'EXECUTOR_BUSY' };
       if (!recovering) this.syncHolds(snapshot); // database truth first: holds survive any restart of this process
       if (!recovering && (this.killed || this.faults >= FAULT_LIMIT || this.reconcileRequired)) return { code: 423, status: 'EXECUTOR_CIRCUIT_OPEN' };
-      const slot = { intentId: p.intentId, monitor: null, socket: null };
+      const slot = { intentId: p.intentId, monitor: null };
       this.slots.set(p.intentId, slot);
       try { return recovering ? await this.recover(p, slot) : await this.execute(p, snapshot, nonce, Number(headers['x-d1-timestamp']), slot, receivedAt, started); }
       finally { if (!slot.monitor) this.slots.delete(p.intentId); }
@@ -235,10 +282,16 @@ export class Executor {
 
   // Fresh natural execution on the persistent session. Database round trips before the buy: exactly one (the atomic commit).
   async execute(p, s, nonce, dispatchedAt, slot, receivedAt, started) {
-    const hash = intentHash(p), attemptId = newId();
-    let consumed = false, bought = null, quote = null, quoteMetrics = null, evaluation = null, lease = null, refusal = null, phase = 'SNAPSHOT';
+    const hash = intentHash(p), attemptId = newId(), persistent = p.sessionUrl === undefined;
+    let consumed = false, bought = null, quote = null, quoteMetrics = null, evaluation = null, lease = null, refusal = null, phase = 'SNAPSHOT', preBuy = null, identityAudit = null;
     const stages = {}; const lap = (key, from) => { stages[key] = Math.max(0, Math.round(this.mono() - from)); };
     lap('authenticationMs', started);
+    // Transport timings from the signed application hand-over, measured there with its monotonic clock. They are
+    // telemetry only, never a filter or financial input. Paper/intent instants remain on the database clock.
+    for (const key of ['appInfoMs','appInheritanceMs','appPrepareMs']) if (Number.isSafeInteger(s?.appTiming?.[key]) && s.appTiming[key]>=0) stages[key]=s.appTiming[key];
+    if (Number.isSafeInteger(s?.timeline?.paperAdmittedAt)) stages.paperAdmissionMs=Math.max(0,s.timeline.paperAdmittedAt-p.decisionAt);
+    if (Number.isSafeInteger(s?.timeline?.paperAdmittedAt)&&Number.isSafeInteger(s?.timeline?.intentCreatedAt)) stages.intentCreationMs=Math.max(0,s.timeline.intentCreatedAt-s.timeline.paperAdmittedAt);
+
     try {
       let mark = this.mono();
       if (!snapshotMatches(s, p)) fail('BROKER_INTENT_MISMATCH');
@@ -250,19 +303,27 @@ export class Executor {
       if (blockReason === 'UNKNOWN_CONTRACT_PENDING_RECONCILIATION') fail('UNKNOWN_CONTRACT_PENDING_RECONCILIATION');
       if (blockReason) fail('EXPOSURE_BLOCKED');
       if ([...this.slots.keys()].filter(k => k !== p.intentId).length >= config.maxConcurrent) fail('EXPOSURE_BLOCKED');
-      if (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'VALIDATING' || s.otpAccountVerified !== true || s.requestHash ||
+      // Without a per-intent OTP the session binding is made by the database inside the commit, from the session it issued.
+      if (s.killSwitch !== false || s.safetyVerified !== true || s.status !== 'VALIDATING' || (!persistent && s.otpAccountVerified !== true) || s.requestHash ||
           s.administrativeAuthorizationActive !== true || !Number.isSafeInteger(s.administrativeValidUntil) ||
           s.administrativeValidUntil <= this.now() || p.validUntil > s.administrativeValidUntil) fail('GOVERNANCE_BLOCKED');
-      const identityAudit = bindingEvidence(s.sessionBinding, p, this.now());
-      if (!validAppId(s.appId)) fail('INVALID_APP_ID');
+      if (!persistent) { identityAudit = bindingEvidence(s.sessionBinding, p, this.now()); if (!validAppId(s.appId)) fail('INVALID_APP_ID'); }
       if (typeof s.decisionProbability !== 'number' || typeof s.requiredEdge !== 'number') fail('PROBABILITY_UNAVAILABLE');
       const decision = { pair: p.pair, direction: p.direction, decisionAt: p.decisionAt, stakeCents: p.stakeCents, durationMinutes: p.durationMinutes, window: config.window };
       lap('snapshotValidationMs', mark);
 
       phase = 'SESSION'; mark = this.mono();
-      lease = await this.session.acquire({ sessionUrl: p.sessionUrl, sessionId: p.sessionId });
+      if (persistent) {
+        const request = { purpose: 'EXECUTE', intentId: p.intentId };
+        lease = await this.renewer.ensure(this.session, request);
+        // A connection opened with a per-intent OTP carries no issuance record: it is replaced by a recorded one.
+        if (!lease.appId) { this.session.close(); lease = await this.renewer.ensure(this.session, request); }
+        if (!validAppId(lease.appId) || !Number.isSafeInteger(lease.otpRequestedAt) || !Number.isSafeInteger(lease.otpRespondedAt) ||
+            this.now() - lease.verifiedAt > LIMITS.warmIdentityMaxAgeMs) fail('DEMO_IDENTITY_NOT_PROVEN');
+        identityAudit = { accountId: p.accountId, sessionId: lease.sessionId, currency: 'USD', environment: 'DERIV_DEMO', otpRequestedAt: lease.otpRequestedAt, otpRespondedAt: lease.otpRespondedAt };
+      } else lease = await this.session.acquire({ sessionUrl: p.sessionUrl, sessionId: p.sessionId });
       lap('sessionAcquireMs', mark);
-      const websocketConnectedAt = this.now();
+      const websocketConnectedAt = this.now(), appId = persistent ? lease.appId : s.appId, sessionId = persistent ? lease.sessionId : p.sessionId;
 
       phase = 'PROPOSAL'; mark = this.mono(); const proposalRequestedAt = this.now();
       quote = await this.session.rpc(proposalRequest(decision), 'proposal', lease);
@@ -278,12 +339,12 @@ export class Executor {
       validatePayload({ ...p }, this.accountId, this.now());
       if (this.killed) fail('KILL_SWITCH_ACTIVE');
       const paper = s.paper ?? {};
-      const preBuy = { ...identityAudit, ...(lease.reused ? {} : { balanceBeforeCents: lease.balanceCents }), proposalId: q.id, appId: s.appId, pair: p.pair, direction: p.direction, stakeCents: p.stakeCents,
+      preBuy = { ...identityAudit, ...(lease.reused ? {} : { balanceBeforeCents: lease.balanceCents }), proposalId: q.id, appId, pair: p.pair, direction: p.direction, stakeCents: p.stakeCents,
         configHash: config.configHash, configVersion: config.configVersion, intelligenceVersion: config.intelligenceVersion,
         shortcode: typeof q.shortcode === 'string' ? q.shortcode : null, quoteAskCents: quoteMetrics.askCents, quotePayoutCents: quoteMetrics.payoutCents,
         signalTimestamp: p.decisionAt, dispatchedAt: int(dispatchedAt), executorReceivedAt: receivedAt, websocketConnectedAt, proposalRequestedAt, proposalReceivedAt, buyRequestedAt: this.now(),
         quoteStartEpoch: quoteMetrics.officialStart, quoteExpirationEpoch: quoteMetrics.officialExpiration,
-        sessionReused: lease.reused, sessionGeneration: lease.generation,
+        sessionReused: lease.reused, sessionGeneration: lease.generation, sessionPersistent: persistent,
         decisionId: s.decisionId ?? null, paperTradeId: s.paperTradeId ?? null,
         paperEntryPrice: paper.entryPrice ?? null, paperBarrier: paper.barrier ?? null, paperExpiration: int(paper.expiration), paperPayoutCents: int(paper.payoutCents),
         paperEntryPriceSource: paper.entryPriceSource ?? null, paperQuotedAskCents: int(paper.quotedAskCents), paperStakeCents: int(paper.stakeCents),
@@ -294,13 +355,16 @@ export class Executor {
       // exposure and marks SUBMITTING. A lost answer may hide a committed send right, so it counts as consumed.
       phase = 'COMMIT'; mark = this.mono(); const commitSentAt = this.now(); consumed = true;
       let claim;
-      try { claim = await this.broker.commit(p, hash, nonce, dispatchedAt, attemptId, quoteMetrics, preBuy); }
+      try { claim = await this.broker.commit(p, hash, nonce, dispatchedAt, attemptId, quoteMetrics, preBuy, sessionId); }
       catch (e) {
         if (e?.message !== 'FINANCIAL_COMMAND_BLOCKED') throw e;
         consumed = false; refusal = e.reason; // signed proof that nothing was committed
         fail(refusal === 'ECONOMIC_POLICY_REJECTED' ? 'ECONOMIC_PARITY_MISMATCH' : 'COMMIT_REFUSED');
       }
       lap('commitMs', mark); const commitAnsweredAt = this.now();
+      // Where the commit time went: inside the application (appMs) and inside the database round trip (dbMs); the rest is
+      // the network between this host and the application. Measured by the application's own monotonic clock.
+      for (const [k, key] of [['appMs', 'commitAppMs'], ['dbMs', 'commitDbMs']]) if (Number.isSafeInteger(claim?.timing?.[k]) && claim.timing[k] >= 0) stages[key] = claim.timing[k];
       if (claim?.granted !== true) {
         consumed = false; refusal = typeof claim?.reason === 'string' && /^[A-Z0-9_]{3,80}$/.test(claim.reason) ? claim.reason : 'UNCLASSIFIED';
         fail(EXPOSURE_REASONS.includes(refusal) ? 'EXPOSURE_BLOCKED' : 'COMMIT_NOT_GRANTED');
@@ -328,11 +392,10 @@ export class Executor {
       lap('totalExecutorMs', started);
       bought.latencies = latencyMetrics(bought); bought.stages = { ...stages }; bought.clockSkewMs = clockSkewMs; bought.economics = { ...evaluation };
       const identified = bought.buyTransactionId && bought.buyPriceCents === p.stakeCents && !bought.evidenceErrors.length;
-      this.log({ event: 'ATTEMPT_ENDED', outcome: 'BUY_SENT', intentId: p.intentId, decisionId: s.decisionId ?? null, stages, clockSkewMs, sessionReused: lease.reused,
+      this.log({ event: 'ATTEMPT_ENDED', outcome: 'BUY_SENT', intentId: p.intentId, decisionId: s.decisionId ?? null, stages, clockSkewMs, sessionReused: lease.reused, sessionPersistent: persistent,
         latencyDecisionToBuyAckMs: bought.buyAcknowledgedAt - p.decisionAt, economics: evaluation });
       await this.broker.event(p, hash, attemptId, identified ? 'BUY_CONFIRMED' : 'EXECUTION_STATUS_UNKNOWN', bought);
-      const deadline = this.now() + LIMITS.monitorMs;
-      this.startMonitor(p, hash, attemptId, bought, slot, this.monitorRpc(deadline, c => this.note(p, hash, attemptId, bought, c, false)), deadline);
+      this.startMonitor(p, hash, attemptId, bought, slot, this.now() + LIMITS.monitorMs, { dbStatus: identified ? 'BUY_CONFIRMED' : 'EXECUTION_STATUS_UNKNOWN' });
       return { code: 202, status: identified ? 'BUY_CONFIRMED' : 'BUY_IDENTIFIED_DETAILS_PENDING' };
     } catch (e) {
       const code = typeof e?.message === 'string' && /^[A-Z0-9_]{3,64}$/.test(e.message) ? e.message : 'UNCLASSIFIED_ERROR';
@@ -341,7 +404,7 @@ export class Executor {
       if (cls !== 'ECONOMIC_REJECTION') this.faults++;
       lap('totalExecutorMs', started);
       this.log({ event: 'ATTEMPT_ENDED', outcome: cls, code, phase, refusal, decisionId: s?.decisionId ?? null, intentId: p.intentId, pair: p.pair, direction: p.direction,
-        economics: evaluation, demoPayoutCents: quoteMetrics?.payoutCents ?? null, stages, sessionReused: lease?.reused ?? null,
+        economics: evaluation, demoPayoutCents: quoteMetrics?.payoutCents ?? null, stages, sessionReused: lease?.reused ?? null, sessionPersistent: persistent,
         latencyDecisionToExecutorMs: receivedAt - p.decisionAt, faultsBefore, faultsAfter: this.faults,
         circuitOpenBefore: faultsBefore >= FAULT_LIMIT, circuitOpenAfter: this.faults >= FAULT_LIMIT });
       if (consumed) {
@@ -349,7 +412,10 @@ export class Executor {
         this.block(p, bought, code, false);
         await this.broker.event(p, hash, attemptId, 'EXECUTION_STATUS_UNKNOWN', bought || {}).catch(() => {});
         await this.reportHold(p, hash, attemptId, bought, code, false);
-        if (bought?.contractId) { const deadline = this.now() + LIMITS.monitorMs; this.startMonitor(p, hash, attemptId, bought, slot, this.monitorRpc(deadline, c => this.note(p, hash, attemptId, bought, c, false)), deadline); }
+        if (bought?.contractId) this.startMonitor(p, hash, attemptId, bought, slot, this.now() + LIMITS.monitorMs, { dbStatus: 'EXECUTION_STATUS_UNKNOWN' });
+        // The buy answer was lost (or never arrived): the contract, if it exists, is looked for read-only by its own
+        // official fingerprint. Nothing is ever sent again for this opportunity.
+        else if (holdKind(code) !== 'FINANCIAL_DIVERGENCE' && preBuy) this.keepRecovering(p, hash, attemptId, null, { preBuy, identity: identityAudit });
         return { code: 409, status: 'EXECUTION_STATUS_UNKNOWN' };
       }
       // Never silent: the terminal reason and whatever was quoted and evaluated become a durable database record.
@@ -367,89 +433,159 @@ export class Executor {
     }
   }
 
-  // Bound read-only recovery of an already consumed contract (REV1 behaviour, own short-lived socket and OTP).
+  // One reading on a renewable connection. When the connection is not READY the executor itself obtains a fresh OTP bound
+  // to this contract (no other execution is needed), proves the Demo identity again and only then reads. A request left
+  // unanswered makes the connection suspect at once (probe; dropped after repeated silence).
+  reader(session, request, f) {
+    return async (body, type) => {
+      const before = session.generation;
+      await this.renewer.ensure(session, request);
+      if (f && session.generation !== before) f.sessionRenewals++;
+      try { return await session.rpc(body, type, null, 'monitor'); }
+      catch (e) { if (UNANSWERED.includes(e?.message)) await session.suspect(); throw e; }
+    };
+  }
+  // The same reading repeated with jittered backoff while the failure is transient, never past the deadline.
+  retrying(read, deadline, onFault) {
+    return async (body, type) => {
+      for (let n = 1; ; n++) {
+        try { return await read(body, type); }
+        catch (e) {
+          const code = codeOf(e); if (!FOLLOW_TRANSIENT.includes(code)) throw e;
+          onFault?.(code); const pause = this.backoff(n);
+          if (this.now() + pause >= deadline) fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
+          await this.wait(pause);
+        }
+      }
+    };
+  }
+  // Bound read-only recovery asked by the application (after a restart, or its periodic check). The OTP it bound to THIS
+  // contract opens the independent read-only connection. One short bounded attempt answers now; whatever is still open
+  // is then followed in the background. No execution slot stays occupied for 20 minutes without progress.
   async recover(p, slot) {
     const hash = intentHash(p);
-    let bought = null, s = null, attemptId = null;
-    const socket = this.socketFactory(); slot.socket = socket;
-    const timer = setTimeout(() => socket.close(), LIMITS.totalMs), recoverDeadline = this.now() + LIMITS.totalMs - LIMITS.rpcMs;
+    let bought = null, s = null, attemptId = null, track = null;
     try {
       s = await this.broker.status(p);
       if (!snapshotMatches(s, p)) fail('BROKER_INTENT_MISMATCH');
       configFor(s, p);
       if (!s.requestHash || s.requestHash !== hash || !s.attemptId) fail('RECOVERY_NOT_BOUND');
       attemptId = s.attemptId;
-      await socket.connect(p.sessionUrl);
-      const identity = await socket.rpc({ balance: 1 }, 'balance');
-      const identityAudit = identityEvidence(identity.balance, s.sessionBinding, p, this.now());
-      bought = s.evidence?.contractId ? s.evidence : await recoverEvidence(socket, s, p);
-      bought = { ...bought, ...identityAudit, durationSeconds: p.durationMinutes * 60 };
+      if (s.status === 'RECONCILED') { this.cleared(p); return { code: 200, status: 'READ_ONLY_RECONCILED' }; }
+      const identityAudit = bindingEvidence(s.sessionBinding, p, this.now());
+      if (this.aux.state !== 'READY' && !this.aux.connecting) await this.aux.acquire({ sessionUrl: p.sessionUrl, sessionId: p.sessionId, meta: { purpose: 'RECOVERY' } }); // proves the Demo identity
+      const request = { purpose: 'RECOVERY', intentId: p.intentId, requestHash: hash, attemptId };
+      track = { settled: s.status === 'SETTLED', bought: null, announced: false, dbStatus: s.status, followUp: this.counters() };
+      const read = this.reader(this.aux, request, track.followUp), deadline = this.now() + LIMITS.totalMs - 6000;
+      bought = s.evidence?.contractId ? s.evidence : await recoverEvidence({ rpc: read }, s, p);
+      bought = { ...bought, ...identityAudit, durationSeconds: p.durationMinutes * 60 }; track.bought = bought;
       if (!/^[0-9]+$/.test(bought.contractId) || !Number.isSafeInteger(Number(bought.contractId)) || Number(bought.contractId) <= 0) fail('INVALID_CONTRACT_EVIDENCE');
-      if (s.status === 'SETTLED') {
-        const reconciliation = await this.settledStatement((body, type) => socket.rpc(body, type), bought, p, recoverDeadline, c => this.note(p, hash, attemptId, bought, c, true));
-        await this.broker.event(p, hash, attemptId, 'RECONCILED', reconciliation);
-        return { code: 200, status: 'READ_ONLY_RECONCILED' };
+      const expiry = expiryOf(bought);
+      if (s.status === 'SETTLED' || (expiry !== null && this.now() >= expiry * 1000)) {
+        try {
+          if (s.status === 'SETTLED') await this.reconcile(p, hash, attemptId, bought, this.retrying(read, deadline, c => this.note(p, hash, attemptId, bought, c, true)), deadline, track);
+          else await this.follow(p, hash, attemptId, bought, deadline, track, { read, independent: true });
+          return { code: 200, status: 'READ_ONLY_RECONCILED' };
+        } catch (e) { if (!RECOVERY_RETRY.includes(codeOf(e))) throw e; }
+        this.block(p, track.bought, 'RECOVERY_IN_PROGRESS', track.settled);
+        await this.reportHold(p, hash, attemptId, track.bought, 'RECOVERY_IN_PROGRESS', track.settled); // durable before returning a background-monitor status
+        this.keepRecovering(p, hash, attemptId, track.bought, { dbStatus: track.dbStatus, settled: track.settled });
+        return { code: 202, status: 'READ_ONLY_RECOVERY_STARTED' };
       }
-      clearTimeout(timer);
-      this.startMonitor(p, hash, attemptId, bought, slot, (body, type) => socket.rpc(body, type), this.now() + LIMITS.monitorMs, () => socket.close());
+      // Still open: the normal read-only monitor resumes on the renewable connections, inside the usual window.
+      this.startMonitor(p, hash, attemptId, bought, slot, Math.min(this.now() + LIMITS.monitorMs, expiry === null ? Infinity : expiry * 1000 + LIMITS.monitorMs - p.durationMinutes * 60000), { dbStatus: s.status });
       return { code: 202, status: 'READ_ONLY_RECOVERY_STARTED' };
     } catch (e) {
-      const code = codeOf(e), settled = s?.status === 'SETTLED';
-      this.faults++; this.block(p, bought, code, settled);
+      const code = codeOf(e), settled = track?.settled === true || s?.status === 'SETTLED';
+      this.faults++; this.block(p, track?.bought ?? bought, code, settled);
       this.log({ event: 'ATTEMPT_ENDED', outcome: 'UNCERTAIN_EXECUTION', code, phase: 'RECOVERY', intentId: p.intentId, faultsAfter: this.faults });
-      if (!settled) await this.broker.event(p, hash, attemptId ?? newId(), 'EXECUTION_STATUS_UNKNOWN', bought || {}).catch(() => {});
-      if (attemptId) await this.reportHold(p, hash, attemptId, bought, code, settled);
-      if (bought?.contractId && attemptId) this.startMonitor(p, hash, attemptId, bought, slot, (body, type) => socket.rpc(body, type), this.now() + LIMITS.monitorMs, () => socket.close());
+      // The contract is never moved backwards: "unknown" is recorded only from a state that allows it.
+      if (attemptId && !settled && UNKNOWN_ALLOWED_FROM.includes(track?.dbStatus ?? s?.status)) await this.broker.event(p, hash, attemptId, 'EXECUTION_STATUS_UNKNOWN', bought || {}).catch(() => {});
+      if (attemptId) await this.reportHold(p, hash, attemptId, track?.bought ?? bought, code, settled);
+      if (attemptId && holdKind(code) !== 'FINANCIAL_DIVERGENCE' && RECOVERY_RETRY.includes(code))
+        this.keepRecovering(p, hash, attemptId, track?.bought ?? bought, { dbStatus: 'EXECUTION_STATUS_UNKNOWN', settled, preBuy: s?.preBuy ?? null, identity: null });
       return { code: 409, status: 'EXECUTION_STATUS_UNKNOWN' };
-    } finally {
-      clearTimeout(timer);
-      if (!slot.monitor) { socket.close(); slot.socket = null; }
     }
   }
+  counters() { return { transientFaults: 0, sessionRenewals: 0, alternateReads: 0 }; }
 
-  // A monitor shares the persistent socket. While the session is down it waits; it never reconnects with a stale OTP
-  // and never buys. If the session does not return before the monitor window ends, the contract is declared of UNKNOWN
-  // result exactly as in REV1: the database suspends the authorization and raises the kill switch, new buys stop, and
-  // the application's bound read-only recovery (own OTP) reconciles it later. Reconciling never re-enables buying:
+  // Read-only monitor of one bought contract. While its window lasts it renews the connection by itself, backs off with
+  // jitter and, after the expiry, also asks the independent official source. If the window ends without an official
+  // answer the contract becomes of UNKNOWN result exactly as before: the database suspends the authorization and raises
+  // the kill switch, and the executor keeps trying read-only in the background. Reconciling never re-enables buying:
   // only the Admin's two-step activation does.
-  monitorRpc(deadline, onFault) {
-    return async (body, type) => {
-      for (;;) {
-        try { return await this.session.rpc(body, type, null, 'monitor'); }
-        catch (e) {
-          if (!RETRYABLE.includes(e?.message)) throw e;
-          onFault?.(e.message);
-          if (this.now() + LIMITS.monitorRetryMs >= deadline) fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
-          await this.wait(LIMITS.monitorRetryMs);
-        }
-      }
-    };
-  }
-  startMonitor(p, hash, attemptId, bought, slot = { monitor: null }, rpc, deadline, release) {
+  startMonitor(p, hash, attemptId, bought, slot = { monitor: null }, deadline, { dbStatus = 'BUY_CONFIRMED' } = {}) {
     this.slots.set(p.intentId, slot);
-    const track = { settled: false, bought };
-    slot.monitor = this.follow(p, hash, attemptId, bought, rpc, deadline, track).catch(async e => {
+    const track = { settled: false, bought, announced: false, dbStatus, followUp: this.counters() };
+    slot.monitor = this.follow(p, hash, attemptId, bought, deadline, track).catch(async e => {
       const code = codeOf(e);
       // This contract (and only this one) is now critically pending: locally at once, durably in the database with its code.
       this.faults++; this.block(p, track.bought, code, track.settled);
-      this.log({ event: 'MONITOR_ENDED_UNKNOWN', intentId: p.intentId, contractId: bought.contractId, code, kind: holdKind(code), phase: this.phaseOf(track.bought, track.settled), faultsAfter: this.faults });
-      // Before the official settlement the contract itself becomes of unknown result (installed rule). After it, the
+      this.log({ event: 'MONITOR_ENDED_UNKNOWN', intentId: p.intentId, contractId: bought.contractId, code, kind: holdKind(code), phase: this.phaseOf(track.bought, track.settled), faultsAfter: this.faults, followUp: track.followUp });
+      // Before the official settlement the contract itself becomes of unknown result (installed rule), once. After it, the
       // official result stays recorded and immutable and only the hold is opened.
-      if (!track.settled) await this.broker.event(p, hash, attemptId, 'EXECUTION_STATUS_UNKNOWN', bought).catch(() => {});
+      if (!track.settled && UNKNOWN_ALLOWED_FROM.includes(track.dbStatus)) { await this.broker.event(p, hash, attemptId, 'EXECUTION_STATUS_UNKNOWN', bought).catch(() => {}); track.dbStatus = 'EXECUTION_STATUS_UNKNOWN'; }
       await this.reportHold(p, hash, attemptId, track.bought, code, track.settled);
-    }).finally(() => { release?.(); slot.monitor = null; this.slots.delete(p.intentId); for (const k of this.noted) if (k.startsWith(p.intentId + ':')) this.noted.delete(k); });
+      // Persistent unavailability is not a verdict: the read-only recovery goes on, spaced, without occupying a slot.
+      if (holdKind(code) !== 'FINANCIAL_DIVERGENCE') this.keepRecovering(p, hash, attemptId, track.bought, { dbStatus: track.dbStatus, settled: track.settled });
+    }).finally(() => { slot.monitor = null; this.slots.delete(p.intentId); for (const k of this.noted) if (k.startsWith(p.intentId + ':')) this.noted.delete(k); });
+  }
+  // Spaced, bounded, read-only attempts on the independent connection (own OTP bound to the contract), also while the
+  // authorization is suspended. It ends when the contract is officially reconciled, when a real disagreement is proven
+  // (durable hold for human review) or when the recovery window closes. It never sends a buy, never repeats a signal and
+  // never reactivates the authorization.
+  keepRecovering(p, hash, attemptId, bought, extra = {}) {
+    if (this.recoveries.has(p.intentId)) return;
+    const r = { attempts: 0, startedAt: this.now(), kick: null, bought, settled: extra.settled === true, dbStatus: extra.dbStatus ?? 'EXECUTION_STATUS_UNKNOWN', followUp: this.counters() };
+    this.recoveries.set(p.intentId, r);
+    r.task = (async () => {
+      const until = this.now() + LIMITS.recoveryWindowMs;
+      while (this.now() < until) {
+        const base = LIMITS.recoveryRetryMs[Math.min(r.attempts, LIMITS.recoveryRetryMs.length - 1)];
+        await Promise.race([this.wait(Math.round(base * (1 + this.random() * LIMITS.backoffJitter))), new Promise(res => { r.kick = res; })]); r.kick = null;
+        r.attempts++;
+        try {
+          if (await this.recoverOnce(p, hash, attemptId, extra, r)) { this.log({ event: 'RECOVERY_RECONCILED', intentId: p.intentId, contractId: r.bought?.contractId ?? null, attempts: r.attempts, waitedMs: this.now() - r.startedAt }); return; }
+        } catch (e) {
+          const code = codeOf(e); this.block(p, r.bought, code, r.settled);
+          this.log({ event: 'RECOVERY_ENDED_DIVERGENCE', intentId: p.intentId, contractId: r.bought?.contractId ?? null, code, kind: holdKind(code), attempts: r.attempts });
+          await this.reportHold(p, hash, attemptId, r.bought, code, r.settled); return;
+        }
+      }
+      this.log({ event: 'RECOVERY_WINDOW_ENDED', intentId: p.intentId, contractId: r.bought?.contractId ?? null, attempts: r.attempts });
+    })().catch(() => {}).finally(() => { this.recoveries.delete(p.intentId); });
+  }
+  async recoverOnce(p, hash, attemptId, extra, r) {
+    const deadline = this.now() + LIMITS.recoveryAttemptMs, request = { purpose: 'RECOVERY', intentId: p.intentId, requestHash: hash, attemptId };
+    const read = this.reader(this.aux, request, r.followUp);
+    const track = { settled: r.settled, bought: r.bought, announced: false, dbStatus: r.dbStatus, followUp: r.followUp };
+    try {
+      if (!r.bought?.contractId) {
+        if (!extra.preBuy) return false; // nothing official to look for
+        r.bought = { ...await recoverEvidence({ rpc: read }, { preBuy: extra.preBuy, evidence: null }, p), ...(extra.identity ?? {}), durationSeconds: p.durationMinutes * 60 }; track.bought = r.bought;
+      }
+      if (r.settled) await this.reconcile(p, hash, attemptId, r.bought, this.retrying(read, deadline, c => this.note(p, hash, attemptId, r.bought, c, true)), deadline, track);
+      else await this.follow(p, hash, attemptId, r.bought, deadline, track, { read, independent: true });
+      return true;
+    } catch (e) {
+      r.bought = track.bought ?? r.bought; r.settled = track.settled; r.dbStatus = track.dbStatus;
+      const code = codeOf(e);
+      if (code === 'SESSION_REFUSED' && e.reason === 'CONTRACT_ALREADY_RECONCILED') { this.cleared(p); return true; }
+      if (RECOVERY_RETRY.includes(code)) return false;
+      throw e;
+    }
   }
   // Statement reconciliation of an officially SETTLED contract. Read-only and bounded: the settlement and its statement
   // rows are published by Deriv at different moments, so the plain absence of a row (or an unreadable page) is read
   // again a limited number of times inside the monitor window. A row that disagrees with the contract fails at once,
   // and an absence that outlives the limit ends as an unknown situation exactly as before: authorization suspended.
-  // Nothing here can send a buy, release a reservation or reactivate anything.
-  async settledStatement(rpc, settled, p, deadline, onPending) {
+  // Nothing here can send a buy, release a reservation or reactivate anything. first = a statement already read.
+  async settledStatement(rpc, settled, p, deadline, onPending, first = null) {
     const startedAt = this.now();
     for (let attempt = 1; ; attempt++) {
       let code;
       try {
-        const statement = await readStatement({ rpc }, settled.startTime - 60, settled.expiration + 120);
+        const statement = attempt === 1 && first ? first : await readStatement({ rpc }, settled.startTime - 60, settled.expiration + 120);
         const reconciliation = reconciliationEvidence(statement, settled, p.accountId);
         if (attempt > 1) this.log({ event: 'STATEMENT_PUBLICATION_RESOLVED', intentId: p.intentId, contractId: settled.contractId, attempts: attempt, waitedMs: this.now() - startedAt });
         return reconciliation;
@@ -464,44 +600,103 @@ export class Executor {
       await this.wait(pause);
     }
   }
-  async follow(p, hash, attemptId, bought, rpc, deadline, track = { settled: false, bought }) {
-    let announced = false;
+  // Official statement + balance of a settled contract -> RECONCILED. rpc already retries transient failures.
+  async reconcile(p, hash, attemptId, settled, rpc, deadline, track, first = null) {
+    const reconciliation = await this.settledStatement(rpc, settled, p, deadline, c => this.note(p, hash, attemptId, settled, c, true), first);
+    const balance = await rpc({ balance: 1 }, 'balance');
+    if (balance.balance?.loginid !== p.accountId || balance.balance?.currency !== 'USD') fail('DEMO_IDENTITY_NOT_PROVEN');
+    reconciliation.balanceAfterSettlementCents = cents(balance.balance.balance);
+    reconciliation.followUp = { ...track.followUp, ...(Number.isSafeInteger(settled.expiration) ? { reconciledAfterExpiryMs: Math.max(0, this.now() - settled.expiration * 1000) } : {}) };
+    await this.broker.event(p, hash, attemptId, 'RECONCILED', reconciliation); track.dbStatus = 'RECONCILED';
+    this.cleared(p);
+  }
+  // The independent official reading of a contract already bought: another connection, opened with its own OTP bound to
+  // this contract. First the same contract query; if that also stays unanswered, the account statement (another call and
+  // another rate bucket). Returns null while nothing official is available; throws only on evidence that disagrees.
+  async alternate(p, hash, attemptId, bought, track, opts = {}) {
+    const f = track.followUp; f.alternateReads++;
+    const read = opts.read ?? this.reader(this.aux, { purpose: 'ALTERNATE', intentId: p.intentId, requestHash: hash, attemptId }, f);
+    try {
+      if (!opts.statementOnly) {
+        try {
+          const result = await read({ proposal_open_contract: 1, contract_id: Number(bought.contractId) }, 'proposal_open_contract');
+          return { result, read, source: 'CONTRACT_ALTERNATE_CONNECTION' };
+        } catch (e) { const code = codeOf(e); if (!FOLLOW_TRANSIENT.includes(code)) throw e; this.note(p, hash, attemptId, bought, code, false); }
+      }
+      const expiry = expiryOf(bought);
+      if (!Number.isSafeInteger(bought.startTime) || expiry === null) return null;
+      const statement = await readStatement({ rpc: read }, bought.startTime - 60, expiry + 120);
+      const settled = statementSettlement(statement, bought, p);
+      return settled ? { settled, read, source: 'OFFICIAL_STATEMENT', statement } : null;
+    } catch (e) {
+      const code = codeOf(e);
+      if (code === 'SESSION_REFUSED' && e.reason === 'CONTRACT_ALREADY_RECONCILED') throw e;
+      if (!FOLLOW_TRANSIENT.includes(code) && !STATEMENT_PENDING.includes(code) && code !== 'ALTERNATE_EVIDENCE_INCONCLUSIVE') throw e;
+      this.note(p, hash, attemptId, bought, code, false);
+      this.log({ event: 'ALTERNATE_READ_UNAVAILABLE', intentId: p.intentId, contractId: bought.contractId, code });
+      return null;
+    }
+  }
+  // The database may already be ahead (a late event of another follow-up, a recovery after a restart): its answer says
+  // so and nothing is ever moved backwards.
+  async record(p, hash, attemptId, state, evidence, track) {
+    const r = await this.broker.event(p, hash, attemptId, state, evidence);
+    track.dbStatus = r?.superseded === true && typeof r.status === 'string' ? r.status : state === 'SETTLEMENT_PENDING' ? track.dbStatus : state;
+    return track.dbStatus;
+  }
+  async follow(p, hash, attemptId, bought, deadline, track, opts = {}) {
+    track.bought = bought; const f = track.followUp;
+    const request = { purpose: 'MONITOR', intentId: p.intentId, requestHash: hash, attemptId };
+    const main = opts.read ?? this.reader(this.session, request, f), poc = { proposal_open_contract: 1, contract_id: Number(bought.contractId) };
+    let failures = 0, stalledSince = null;
     while (this.now() < deadline) {
-      let result;
-      try { result = await rpc({ proposal_open_contract: 1, contract_id: Number(bought.contractId) }, 'proposal_open_contract'); }
+      let result = null, settled = null, read = main, source = 'CONTRACT', statement = null;
+      try { result = await main(poc, 'proposal_open_contract'); failures = 0; stalledSince = null; }
       catch (e) {
         // A failed read of a contract that is still open (or just expired) is not a verdict about it: the exact code is
-        // recorded and the contract is read again, never past the monitor window. Evidence that disagrees is not retried.
+        // recorded and the contract is read again, never past the window. Evidence that disagrees is not retried.
         const code = codeOf(e);
+        if (code === 'SESSION_REFUSED' && e.reason === 'CONTRACT_ALREADY_RECONCILED') { this.cleared(p); return; }
         if (!FOLLOW_TRANSIENT.includes(code)) throw e;
-        this.note(p, hash, attemptId, bought, code, false);
-        if (this.now() + LIMITS.monitorRetryMs >= deadline) fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
-        await this.wait(LIMITS.monitorRetryMs); continue;
+        this.note(p, hash, attemptId, bought, code, false); f.transientFaults++; failures++; stalledSince ??= this.now();
+        const expiry = expiryOf(bought);
+        if (expiry !== null && this.now() >= expiry * 1000 && (opts.independent || failures >= LIMITS.alternateAfterFailures || this.now() - stalledSince >= LIMITS.alternateAfterMs)) {
+          let alt = null;
+          try { alt = await this.alternate(p, hash, attemptId, bought, track, opts.independent ? { read: main, statementOnly: true } : {}); }
+          catch (x) { if (codeOf(x) === 'SESSION_REFUSED' && x.reason === 'CONTRACT_ALREADY_RECONCILED') { this.cleared(p); return; } throw x; }
+          if (alt) { result = alt.result ?? null; settled = alt.settled ?? null; read = alt.read; source = alt.source; statement = alt.statement ?? null; }
+        }
+        if (!result && !settled) {
+          // After expiry, 45 s without progress is enough: durable uncertainty, release the execution slot, and keep
+          // only short spaced read-only recoveries. Never wait 20 minutes on a connection with no progress.
+          if (expiry !== null && this.now() >= expiry * 1000 && this.now() - stalledSince >= LIMITS.monitorStallMs) fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
+          const pause = this.backoff(failures);
+          if (this.now() + pause >= deadline) fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
+          await this.wait(pause); continue;
+        }
       }
-      bought = contractEvidence(result.proposal_open_contract, bought, p); track.bought = bought;
-      if (bought.evidenceErrors?.length) fail('ACK_INTEGRITY_REQUIRES_HUMAN_REVIEW');
-      if (!announced) {
-        await this.broker.event(p, hash, attemptId, 'BUY_CONFIRMED', bought);
-        await this.broker.event(p, hash, attemptId, 'SETTLEMENT_PENDING', bought);
-        announced = true;
+      if (result) {
+        bought = contractEvidence(result.proposal_open_contract, bought, p); track.bought = bought;
+        if (bought.evidenceErrors?.length) fail('ACK_INTEGRITY_REQUIRES_HUMAN_REVIEW');
+        if (!track.announced) {
+          if (await this.record(p, hash, attemptId, 'BUY_CONFIRMED', bought, track) === 'BUY_CONFIRMED') await this.record(p, hash, attemptId, 'SETTLEMENT_PENDING', bought, track);
+          track.announced = true;
+          if (track.dbStatus === 'RECONCILED') { this.cleared(p); return; }
+        }
+        settled = settlementEvidence(result, bought);
+        if (settled && source !== 'CONTRACT') settled.settlementSource = source;
       }
-      const settled = settlementEvidence(result, bought);
       if (settled) {
-        await this.broker.event(p, hash, attemptId, 'SETTLED', settled); track.settled = true; track.bought = settled;
-        const reconciliation = await this.settledStatement(rpc, settled, p, deadline, c => this.note(p, hash, attemptId, settled, c, true));
-        const balance = await rpc({ balance: 1 }, 'balance');
-        if (balance.balance?.loginid !== p.accountId || balance.balance?.currency !== 'USD') fail('DEMO_IDENTITY_NOT_PROVEN');
-        reconciliation.balanceAfterSettlementCents = cents(balance.balance.balance);
-        await this.broker.event(p, hash, attemptId, 'RECONCILED', reconciliation);
-        // Only THIS contract's pending is cleared, and never a proven divergence (that one needs the Admin's review in the
-        // database). Every other contract keeps its own block, here and in the database.
-        if (this.pending.get(p.intentId)?.kind !== 'FINANCIAL_DIVERGENCE') this.pending.delete(p.intentId);
+        const rpc = this.retrying(read, deadline, c => { this.note(p, hash, attemptId, settled, c, true); f.transientFaults++; });
+        if (await this.record(p, hash, attemptId, 'SETTLED', settled, track) === 'RECONCILED') { this.cleared(p); return; }
+        track.settled = true; track.bought = settled;
+        await this.reconcile(p, hash, attemptId, settled, rpc, deadline, track, statement);
         return;
       }
       // The duration is fixed, so the contract is read once now and again only after its official expiry (the
       // trading bucket is shared by every open contract: 80 calls per minute per user).
       const untilExpiry = bought.expiration * 1000 + LIMITS.settleLagMs - this.now();
-      await this.wait(Math.max(5000, Math.min(untilExpiry, deadline - this.now())));
+      await this.wait(Math.max(opts.independent ? 1000 : 5000, Math.min(untilExpiry, deadline - this.now())));
     }
     fail('MONITOR_TIMEOUT_REQUIRES_RECOVERY');
   }
